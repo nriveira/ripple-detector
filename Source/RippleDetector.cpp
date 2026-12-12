@@ -3,6 +3,7 @@
 #include "RippleDetectorEditor.h"
 
 #define CALIBRATION_DURATION_SECONDS 20
+#define HILBERT_TTL_PULSE_MS 4 //TTL pulse width in Hilbert mode (RMS mode keeps one RMS window)
 
 RippleDetectorSettings::RippleDetectorSettings()
 {
@@ -39,11 +40,20 @@ void RippleDetector::registerParameters()
         "TTL line on which output events will be triggered",
         16);
 
+    addCategoricalParameter (
+        Parameter::STREAM_SCOPE,
+        "det_method",
+        "Method",
+        "Signal used for ripple detection. Hilbert: per-sample amplitude envelope (magnitude of the analytic signal), lowest latency. \
+		RMS: RMS over non-overlapping windows of 'RMS Samples' samples (original method). Changing it triggers a recalibration.",
+        { "RMS", "Hilbert" },
+        1);
+
     addFloatParameter (
         Parameter::STREAM_SCOPE,
         "ripple_std",
         "Ripple Std Dev",
-        "Number of RMS standard deviations above the mean to calculate the amplitude threshold",
+        "Number of standard deviations (of the RMS or Hilbert envelope) above the mean to calculate the amplitude threshold",
         "",
         5, //default
         0, //min
@@ -55,7 +65,7 @@ void RippleDetector::registerParameters()
         Parameter::STREAM_SCOPE,
         "time_thresh",
         "Time Thresh.",
-        "Minimum period (in ms) during which the RMS values must be above the amplitude threshold for ripples to be detected.",
+        "Minimum period (in ms) during which the RMS or envelope values must be above the amplitude threshold for ripples to be detected.",
         "ms",
         10,
         0,
@@ -77,7 +87,7 @@ void RippleDetector::registerParameters()
         Parameter::STREAM_SCOPE,
         "rms_samples",
         "RMS Samples",
-        "Number of samples used to calculate the RMS value",
+        "Number of samples used to calculate the RMS value (RMS method only)",
         "",
         128,
         1,
@@ -171,14 +181,21 @@ void RippleDetector::updateSettings()
         settings[stream->getStreamId()]->counterMovDownThresh = 0;
 
         settings[stream->getStreamId()]->pointsProcessed = 0;
+        settings[stream->getStreamId()]->refractorySamplesRemaining = 0;
+        settings[stream->getStreamId()]->ttlSamplesRemaining = 0;
+        settings[stream->getStreamId()]->onRefractoryTime = false;
+        settings[stream->getStreamId()]->rippleDetected = false;
+        settings[stream->getStreamId()]->sampleRate = stream->getSampleRate();
 
-        calibrationRmsValues[stream->getStreamId()].clear();
-        calibrationMovRmsValues[stream->getStreamId()].clear();
+        settings[stream->getStreamId()]->hilbert.reset();
+        settings[stream->getStreamId()]->rippleCalibStats.reset();
+        settings[stream->getStreamId()]->movCalibStats.reset();
 
         settings[stream->getStreamId()]->calibrationPoints = stream->getSampleRate() * CALIBRATION_DURATION_SECONDS;
 
         parameterValueChanged (stream->getParameter ("Ripple_Input"));
         parameterValueChanged (stream->getParameter ("Ripple_Out"));
+        parameterValueChanged (stream->getParameter ("det_method"));
         parameterValueChanged (stream->getParameter ("ripple_std"));
         parameterValueChanged (stream->getParameter ("time_thresh"));
         parameterValueChanged (stream->getParameter ("refr_time"));
@@ -245,6 +262,18 @@ void RippleDetector::parameterValueChanged (Parameter* param)
     else if (paramName.equalsIgnoreCase ("Ripple_Out"))
     {
         settings[streamId]->rippleOutputChannel = (int) param->getValue();
+    }
+    else if (paramName.equalsIgnoreCase ("det_method"))
+    {
+        DetectionMethod newMethod = ((CategoricalParameter*) param)->getSelectedIndex() == 0
+                                        ? DetectionMethod::RMS
+                                        : DetectionMethod::HILBERT;
+
+        // RMS and envelope statistics differ, so the baseline must be recomputed
+        if (newMethod != settings[streamId]->detectionMethod)
+            shouldCalibrate = true;
+
+        settings[streamId]->detectionMethod = newMethod;
     }
     else if (paramName.equalsIgnoreCase ("ripple_std"))
     {
@@ -369,137 +398,130 @@ void RippleDetector::parameterValueChanged (Parameter* param)
 // Data acquisition and manipulation loop
 void RippleDetector::process (AudioBuffer<float>& buffer)
 {
+    // Read the calibration request once so that every stream recalibrates, not only the first one
+    const bool calibrateRequested = shouldCalibrate.exchange (false);
+
     for (auto stream : getDataStreams())
     {
         if ((*stream)["enable_stream"])
         {
             const uint16 streamId = stream->getStreamId();
             const int64 firstSampleInBlock = getFirstSampleNumberForBlock (streamId);
-            const uint32 numSamplesInBlock = getNumSamplesInBlock (streamId);
+            const int numSamplesInBlock = (int) getNumSamplesInBlock (streamId);
+            RippleDetectorSettings* s = settings[streamId];
 
-            if (settings[streamId]->rippleInputChannel < 0)
-                return;
+            if (s->rippleInputChannel < 0)
+                continue;
+
+            if (numSamplesInBlock <= 0)
+                continue;
 
             float sampleRate = stream->getSampleRate();
-
-            if (! numSamplesInBlock)
-                return;
+            s->sampleRate = sampleRate;
 
             // Enable detection again if the mov. detector channel is "-" or if calibration button was clicked
-            if (! settings[streamId]->pluginEnabled && (! settings[streamId]->movSwitchEnabled || shouldCalibrate))
+            if (! s->pluginEnabled && (! s->movSwitchEnabled || calibrateRequested))
             {
-                settings[streamId]->pluginEnabled = true;
-                TTLEventPtr event = settings[streamId]->createEvent (
-                    settings[streamId]->movementOutputChannel, firstSampleInBlock, false);
+                s->pluginEnabled = true;
+                TTLEventPtr event = s->createEvent (s->movementOutputChannel, firstSampleInBlock, false);
                 addEvent (event, 0);
             }
 
-            settings[streamId]->numSamplesTimeThreshold = ceil (sampleRate * settings[streamId]->timeThreshold / 1000);
-            settings[streamId]->minMovSamplesBelowThresh = ceil (sampleRate * settings[streamId]->minTimeWoMov / 1000);
-            settings[streamId]->minMovSamplesAboveThresh = ceil (sampleRate * settings[streamId]->minTimeWMov / 1000);
+            s->numSamplesTimeThreshold = ceil (sampleRate * s->timeThreshold / 1000);
+            s->minMovSamplesBelowThresh = ceil (sampleRate * s->minTimeWoMov / 1000);
+            s->minMovSamplesAboveThresh = ceil (sampleRate * s->minTimeWMov / 1000);
 
-            settings[streamId]->threshold = settings[streamId]->rmsMean + settings[streamId]->rippleSds * settings[streamId]->rmsStdDev;
-            settings[streamId]->movThreshold = settings[streamId]->movRmsMean + settings[streamId]->movSds * settings[streamId]->movRmsStdDev;
+            s->threshold = s->rmsMean + s->rippleSds * s->rmsStdDev;
+            s->movThreshold = s->movRmsMean + s->movSds * s->movRmsStdDev;
 
-            // Check if the number of samples to calculate the RMS is not
-            // larger than the total number of samples provided in this cycle and adjust if necessary
-            if (settings[streamId]->rmsSamples > numSamplesInBlock)
-                settings[streamId]->rmsSamples = numSamplesInBlock;
+            // The RMS window cannot be larger than the number of samples provided in this cycle
+            const int windowSize = jlimit (1, numSamplesInBlock, s->rmsSamples);
 
             // Check if need to calibrate
-            if (shouldCalibrate || (settings[streamId]->movChannChanged && settings[streamId]->movementInputChannel > 0))
+            if (calibrateRequested || (s->movChannChanged && s->movementInputChannel > 0))
             {
-                LOGC ("Calibrating...");
-                settings[streamId]->isCalibrating = true;
-                settings[streamId]->movChannChanged = false;
-
-                settings[streamId]->pointsProcessed = 0;
-
-                calibrationRmsValues[streamId].clear();
-                calibrationMovRmsValues[streamId].clear();
-
-                shouldCalibrate = false;
+                // Don't leave the ripple TTL high while detection is paused for calibration
+                if (s->rippleDetected)
+                {
+                    addEvent (s->createEvent (s->rippleOutputChannel, firstSampleInBlock, 0), 0);
+                    s->rippleDetected = false;
+                }
+                startCalibration (streamId);
             }
 
-            const float* rippleData = buffer.getReadPointer (settings[streamId]->rippleInputChannel, 0);
+            const float* rippleData = buffer.getReadPointer (s->rippleInputChannel, 0);
             const float* emgData { NULL };
             const float* accelData[3] { NULL, NULL, NULL };
             std::vector<float> accMagnit;
-            accMagnit.clear();
 
-            if (settings[streamId]->movSwitchEnabled)
+            if (s->movSwitchEnabled)
             {
-                if (settings[streamId]->movSwitch.equalsIgnoreCase ("ACC"))
+                if (s->movSwitch.equalsIgnoreCase ("ACC"))
                 {
-                    for (int i = 0; i < settings[streamId]->movementChannels.size(); i++)
+                    for (int i = 0; i < s->movementChannels.size(); i++)
                     {
-                        accelData[i] = buffer.getReadPointer (settings[streamId]->movementChannels[i], 0);
+                        accelData[i] = buffer.getReadPointer (s->movementChannels[i], 0);
                     }
                     accMagnit = calculateAccelMod (accelData, numSamplesInBlock);
                 }
                 else //EMG
                 {
-                    emgData = buffer.getReadPointer (settings[streamId]->movementInputChannel, 0);
+                    emgData = buffer.getReadPointer (s->movementInputChannel, 0);
                 }
             }
 
-            rmsValuesArray[streamId].clear();
-            movRmsValuesArray[streamId].clear();
-            rmsNumSamplesArray[streamId].clear();
-            movRmsNumSamplesArray[streamId].clear();
+            std::vector<DetectionStep>& ripple = rippleSteps[streamId];
+            std::vector<DetectionStep>& movement = movSteps[streamId];
+            ripple.clear();
+            movement.clear();
 
-            for (int rmsStartIdx = 0; rmsStartIdx < numSamplesInBlock; rmsStartIdx += settings[streamId]->rmsSamples)
+            // Movement (EMG/ACC) RMS windows. A window's value becomes available at its last sample.
+            if (s->movSwitchEnabled)
             {
-                if (rmsStartIdx + settings[streamId]->rmsSamples > numSamplesInBlock)
-                    settings[streamId]->rmsEndIdx = numSamplesInBlock;
-                else
-                    settings[streamId]->rmsEndIdx = rmsStartIdx + settings[streamId]->rmsSamples;
-
-                double rms = calculateRms (rippleData, rmsStartIdx, settings[streamId]->rmsEndIdx);
-
-                double movRms = 0;
-                if (settings[streamId]->movSwitchEnabled)
+                for (int start = 0; start < numSamplesInBlock; start += windowSize)
                 {
-                    if (settings[streamId]->movSwitch.equalsIgnoreCase ("ACC"))
-                        movRms = calculateRms (accMagnit, rmsStartIdx, settings[streamId]->rmsEndIdx);
+                    const int end = jmin (start + windowSize, numSamplesInBlock);
+                    double movRms;
+                    if (s->movSwitch.equalsIgnoreCase ("ACC"))
+                        movRms = calculateRms (accMagnit, start, end);
                     else //EMG
-                        movRms = calculateRms (emgData, rmsStartIdx, settings[streamId]->rmsEndIdx);
-                }
-
-                if (settings[streamId]->isCalibrating)
-                {
-                    calibrationRmsValues[streamId].push_back (rms);
-                    settings[streamId]->rmsMean += rms;
-
-                    if (settings[streamId]->movSwitchEnabled)
-                    {
-                        calibrationMovRmsValues[streamId].push_back (movRms);
-                        settings[streamId]->movRmsMean += movRms;
-                    }
-                }
-                else
-                {
-                    rmsValuesArray[streamId].push_back (rms);
-                    rmsNumSamplesArray[streamId].push_back (settings[streamId]->rmsEndIdx - rmsStartIdx);
-
-                    if (settings[streamId]->movSwitchEnabled)
-                    {
-                        movRmsValuesArray[streamId].push_back (movRms);
-                        movRmsNumSamplesArray[streamId].push_back (settings[streamId]->rmsEndIdx - rmsStartIdx);
-                    }
+                        movRms = calculateRms (emgData, start, end);
+                    movement.push_back ({ movRms, end - 1, end - start });
                 }
             }
 
-            if (settings[streamId]->isCalibrating)
+            // Ripple detection signal
+            if (s->detectionMethod == DetectionMethod::RMS)
             {
-                settings[streamId]->pointsProcessed += numSamplesInBlock;
-                if (settings[streamId]->pointsProcessed >= settings[streamId]->calibrationPoints)
+                for (int start = 0; start < numSamplesInBlock; start += windowSize)
+                {
+                    const int end = jmin (start + windowSize, numSamplesInBlock);
+                    ripple.push_back ({ calculateRms (rippleData, start, end), end - 1, end - start });
+                }
+            }
+            else //HILBERT: one envelope value per sample
+            {
+                ripple.reserve (numSamplesInBlock);
+                for (int i = 0; i < numSamplesInBlock; i++)
+                    ripple.push_back ({ s->hilbert.process (rippleData[i]), i, 1 });
+            }
+
+            if (s->isCalibrating)
+            {
+                for (const auto& step : ripple)
+                    s->rippleCalibStats.add (step.value);
+
+                for (const auto& step : movement)
+                    s->movCalibStats.add (step.value);
+
+                s->pointsProcessed += numSamplesInBlock;
+                if (s->pointsProcessed >= s->calibrationPoints)
                     finishCalibration (streamId);
             }
             else
             {
                 detectRipples (streamId);
-                if (settings[streamId]->movSwitchEnabled)
+                if (s->movSwitchEnabled)
                     evalMovement (streamId);
             }
         }
@@ -517,7 +539,7 @@ double RippleDetector::calculateRms (const float* data, int initIndex, int endIn
 
     return sqrt (sum / (endIndex - initIndex));
 }
-double RippleDetector::calculateRms (std::vector<float> data, int initIndex, int endIndex)
+double RippleDetector::calculateRms (const std::vector<float>& data, int initIndex, int endIndex)
 {
     double sum = 0.0;
     for (int idx = initIndex; idx < endIndex; idx++)
@@ -539,142 +561,157 @@ std::vector<float> RippleDetector::calculateAccelMod (const float* axis[3], int 
     return modArr;
 }
 
+
+// Reset all baseline statistics and detection state, and start a new calibration period
+void RippleDetector::startCalibration (uint64 streamId)
+{
+    LOGC ("Calibrating...");
+    RippleDetectorSettings* s = settings[streamId];
+
+    s->isCalibrating = true;
+    s->movChannChanged = false;
+    s->pointsProcessed = 0;
+
+    s->rmsMean = 0;
+    s->rmsStdDev = 0;
+    s->movRmsMean = 0;
+    s->movRmsStdDev = 0;
+    s->threshold = 0;
+    s->movThreshold = 0;
+    s->rippleCalibStats.reset();
+    s->movCalibStats.reset();
+
+    s->counterAboveThresh = 0;
+    s->flagTimeThreshold = false;
+    s->onRefractoryTime = false;
+    s->refractorySamplesRemaining = 0;
+    s->ttlSamplesRemaining = 0;
+
+    s->counterMovUpThresh = 0;
+    s->counterMovDownThresh = 0;
+    s->flagMovMinTimeUp = false;
+    s->flagMovMinTimeDown = false;
+}
+
 // Called when calibration step is over
 void RippleDetector::finishCalibration (uint64 streamId)
 {
     LOGC ("Calibration finished!");
+    RippleDetectorSettings* s = settings[streamId];
 
     // Set flag to false to end the calibration period
-    settings[streamId]->isCalibrating = false;
+    s->isCalibrating = false;
 
-    // Calculate RMS mean and standard deviation and the final amplitude threshold
-    int numCalibrationPoints = calibrationRmsValues[streamId].size();
-    LOGC ("Got ", numCalibrationPoints, " calibration points");
-    LOGC ("RMS mean before: ", settings[streamId]->rmsMean);
-    settings[streamId]->rmsMean = settings[streamId]->rmsMean / (double) numCalibrationPoints;
-    LOGC ("RMS mean after: ", settings[streamId]->rmsMean);
-    for (unsigned int idx = 0; idx < numCalibrationPoints; idx++)
-    {
-        settings[streamId]->rmsStdDev += pow (calibrationRmsValues[streamId][idx] - settings[streamId]->rmsMean, 2.0);
-    }
-    settings[streamId]->rmsStdDev = sqrt (settings[streamId]->rmsStdDev / ((double) numCalibrationPoints - 1.0));
-    settings[streamId]->threshold = settings[streamId]->rmsMean + settings[streamId]->rippleSds * settings[streamId]->rmsStdDev;
+    const String signalName = s->detectionMethod == DetectionMethod::RMS ? "RMS" : "Hilbert envelope";
 
-    // Calculate EMR/ACC RMS mean and standard deviation if the switching mechanism is enabled
-    if (settings[streamId]->movSwitchEnabled)
+    // Mean and standard deviation of the detection signal and the final amplitude threshold
+    LOGC ("Got ", s->rippleCalibStats.count(), " calibration points (", signalName, ")");
+    s->rmsMean = s->rippleCalibStats.getMean();
+    s->rmsStdDev = s->rippleCalibStats.getStdDev();
+    s->threshold = s->rmsMean + s->rippleSds * s->rmsStdDev;
+
+    // EMG/ACC RMS mean and standard deviation if the switching mechanism is enabled
+    if (s->movSwitchEnabled)
     {
-        int numMovCalibrationPoints = calibrationMovRmsValues[streamId].size();
-        settings[streamId]->movRmsMean = settings[streamId]->movRmsMean / (double) numMovCalibrationPoints;
-        for (unsigned int idx = 0; idx < numMovCalibrationPoints; idx++)
-        {
-            settings[streamId]->movRmsStdDev += pow (calibrationMovRmsValues[streamId][idx] - settings[streamId]->movRmsMean, 2.0);
-        }
-        settings[streamId]->movRmsStdDev = sqrt (settings[streamId]->movRmsStdDev / ((double) numMovCalibrationPoints - 1.0));
-        settings[streamId]->movThreshold = settings[streamId]->movRmsMean + settings[streamId]->movSds * settings[streamId]->movRmsStdDev;
+        s->movRmsMean = s->movCalibStats.getMean();
+        s->movRmsStdDev = s->movCalibStats.getStdDev();
+        s->movThreshold = s->movRmsMean + s->movSds * s->movRmsStdDev;
     }
 
     // Print calculated statistics
-    LOGC ("Ripple channel -> RMS mean: ", settings[streamId]->rmsMean);
-    LOGC ("Ripple channel -> RMS std: ", settings[streamId]->rmsStdDev);
-    LOGC ("Ripple channel -> threshold amplifier: ", settings[streamId]->rippleSds);
-    LOGC ("Ripple channel -> final RMS threshold: ", settings[streamId]->threshold);
+    LOGC ("Ripple channel -> ", signalName, " mean: ", s->rmsMean);
+    LOGC ("Ripple channel -> ", signalName, " std: ", s->rmsStdDev);
+    LOGC ("Ripple channel -> threshold amplifier: ", s->rippleSds);
+    LOGC ("Ripple channel -> final ", signalName, " threshold: ", s->threshold);
 
     // Print EMG/ACC statistics if the switching mechanism is enabled
-    if (settings[streamId]->movSwitchEnabled)
+    if (s->movSwitchEnabled)
     {
-        String movSwitchStr;
-        if (settings[streamId]->movSwitch.equalsIgnoreCase ("EMG"))
-        {
-            movSwitchStr = "EMG";
-        }
-        else
-        {
-            movSwitchStr = "Accel. Magnit.";
-        }
+        String movSwitchStr = s->movSwitch.equalsIgnoreCase ("EMG") ? "EMG" : "Accel. Magnit.";
 
-        LOGC (movSwitchStr, " RMS mean: ", settings[streamId]->movRmsMean);
-        LOGC (movSwitchStr, " RMS std: ", settings[streamId]->movRmsStdDev);
-        LOGC (movSwitchStr, " threshold amplifier: ", settings[streamId]->movSds);
-        LOGC (movSwitchStr, " final RMS threshold: ", settings[streamId]->movThreshold);
+        LOGC (movSwitchStr, " RMS mean: ", s->movRmsMean);
+        LOGC (movSwitchStr, " RMS std: ", s->movRmsStdDev);
+        LOGC (movSwitchStr, " threshold amplifier: ", s->movSds);
+        LOGC (movSwitchStr, " final RMS threshold: ", s->movThreshold);
     }
 }
 
-// Evaluate RMS values in the detection algorithm
+// Evaluate the detection signal (RMS windows or per-sample envelope) in the detection algorithm.
+// All durations (time threshold, refractory period, TTL pulse) are counted in samples, so a
+// step of an RMS window advances them by the window length and an envelope step by one sample.
 void RippleDetector::detectRipples (uint64 streamId)
 {
-    std::vector<double>& rmsValues = rmsValuesArray[streamId];
-    std::vector<int>& rmsNumSamples = rmsNumSamplesArray[streamId];
+    RippleDetectorSettings* s = settings[streamId];
+    const int64 firstSampleInBlock = getFirstSampleNumberForBlock (streamId);
 
-    // Iterate over RMS blocks inside buffer
-    for (unsigned int rmsIdx = 0; rmsIdx < rmsValues.size(); rmsIdx++)
+    const int64 ttlPulseSamples = s->detectionMethod == DetectionMethod::RMS
+                                      ? (int64) jmax (1, s->rmsSamples)
+                                      : (int64) jmax (1.0, ceil (s->sampleRate * HILBERT_TTL_PULSE_MS / 1000.0));
+    const int64 refractorySamples = (int64) ceil (s->sampleRate * s->refractoryTime / 1000.0);
+
+    for (const auto& step : rippleSteps[streamId])
     {
-        double rms = rmsValues[rmsIdx];
-        int samples = rmsNumSamples[rmsIdx];
-
-        // Reset TTL if ripple was detected during the last iteration
-        if (settings[streamId]->rippleDetected)
+        // Turn the TTL off once the pulse width has elapsed
+        if (s->rippleDetected)
         {
-            if (settings[streamId]->pluginEnabled)
+            s->ttlSamplesRemaining -= step.numSamples;
+            if (s->ttlSamplesRemaining <= 0)
             {
-                TTLEventPtr event = settings[streamId]->createEvent (
-                    settings[streamId]->rippleOutputChannel,
-                    getFirstSampleNumberForBlock (streamId) + rmsIdx,
+                TTLEventPtr event = s->createEvent (
+                    s->rippleOutputChannel,
+                    firstSampleInBlock + step.sampleOffset,
                     0);
-                addEvent (event, rmsIdx);
+                addEvent (event, step.sampleOffset);
+                s->rippleDetected = false;
             }
-            settings[streamId]->rippleDetected = false;
         }
 
-        // Counter: acumulate time above threshold
-        if (rms > settings[streamId]->threshold)
+        // Check and reset refractory period
+        if (s->onRefractoryTime)
         {
-            settings[streamId]->counterAboveThresh += samples;
+            s->refractorySamplesRemaining -= step.numSamples;
+            if (s->refractorySamplesRemaining <= 0)
+                s->onRefractoryTime = false;
+        }
+
+        // Counter: accumulate time above threshold
+        if (step.value > s->threshold)
+        {
+            s->counterAboveThresh += step.numSamples;
         }
         else
         {
-            settings[streamId]->counterAboveThresh = 0;
-            settings[streamId]->flagTimeThreshold = false;
+            s->counterAboveThresh = 0;
+            s->flagTimeThreshold = false;
         }
 
         // Set flag to indicate that time threshold was achieved
-        if (settings[streamId]->counterAboveThresh > settings[streamId]->numSamplesTimeThreshold)
+        if (s->counterAboveThresh > s->numSamplesTimeThreshold)
         {
-            settings[streamId]->flagTimeThreshold = true;
+            s->flagTimeThreshold = true;
         }
 
         // Send TTL if ripple is detected and it is not on refractory period
-        if (settings[streamId]->flagTimeThreshold && ! settings[streamId]->onRefractoryTime)
+        if (s->flagTimeThreshold && ! s->onRefractoryTime)
         {
-            if (settings[streamId]->pluginEnabled)
+            if (s->pluginEnabled && ! s->rippleDetected)
             {
-                TTLEventPtr event = settings[streamId]->createEvent (
-                    settings[streamId]->rippleOutputChannel,
-                    getFirstSampleNumberForBlock (streamId) + rmsIdx,
+                TTLEventPtr event = s->createEvent (
+                    s->rippleOutputChannel,
+                    firstSampleInBlock + step.sampleOffset,
                     1);
-                addEvent (event, rmsIdx);
-                // LOGC ("Ripple detected on stream: ", streamId);
-            }
-            else
-            {
-                // LOGC ("Ripple detected on stream", streamId, "but TTL event was blocked by movement detection.\n");
-            }
+                addEvent (event, step.sampleOffset);
 
-            settings[streamId]->rippleDetected = true;
+                // rippleDetected means "TTL is high", so the off event is always sent
+                s->rippleDetected = true;
+                s->ttlSamplesRemaining = ttlPulseSamples;
+            }
 
             // Start refractory period
-            settings[streamId]->onRefractoryTime = true;
-            settings[streamId]->refractoryTimeStart = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::system_clock::now().time_since_epoch());
-        }
-
-        //printf("en %d, refrac %d, rms %f, thresh %f, counterAboveThresh %d\n", pluginEnabled, onRefractoryTime, rms, threshold, counterAboveThresh);
-
-        // Check and reset refractory time
-        if (settings[streamId]->onRefractoryTime)
-        {
-            settings[streamId]->timeNow = std::chrono::duration_cast<std::chrono::milliseconds> (std::chrono::system_clock::now().time_since_epoch());
-            if (settings[streamId]->timeNow.count() - settings[streamId]->refractoryTimeStart.count() >= settings[streamId]->refractoryTime)
+            if (refractorySamples > 0)
             {
-                settings[streamId]->onRefractoryTime = false;
+                s->onRefractoryTime = true;
+                s->refractorySamplesRemaining = refractorySamples;
             }
         }
     }
@@ -683,57 +720,55 @@ void RippleDetector::detectRipples (uint64 streamId)
 // Evaluate EMG/ACC signal to enable or disable ripple detection
 void RippleDetector::evalMovement (uint64 streamId)
 {
-    // Iterate over RMS blocks inside buffer
-    for (unsigned int rmsIdx = 0; rmsIdx < movRmsValuesArray[streamId].size(); rmsIdx++)
-    {
-        double rms = movRmsValuesArray[streamId][rmsIdx];
-        int samples = movRmsNumSamplesArray[streamId][rmsIdx];
+    RippleDetectorSettings* s = settings[streamId];
+    const int64 firstSampleInBlock = getFirstSampleNumberForBlock (streamId);
 
-        // Counter: acumulate time above or below threshold
-        if (rms > settings[streamId]->movThreshold)
+    // Iterate over RMS blocks inside buffer
+    for (const auto& step : movSteps[streamId])
+    {
+        // Counter: accumulate time above or below threshold
+        if (step.value > s->movThreshold)
         {
-            settings[streamId]->counterMovUpThresh += samples;
-            settings[streamId]->flagMovMinTimeDown = false;
+            s->counterMovUpThresh += step.numSamples;
+            s->flagMovMinTimeDown = false;
         }
         else
         {
-            settings[streamId]->counterMovDownThresh += samples;
-            settings[streamId]->flagMovMinTimeUp = false;
-            settings[streamId]->counterMovUpThresh = 0;
+            s->counterMovDownThresh += step.numSamples;
+            s->flagMovMinTimeUp = false;
+            s->counterMovUpThresh = 0;
         }
 
         // Set flags when minimum time above or below threshold is achieved
-        if (settings[streamId]->counterMovUpThresh > settings[streamId]->minMovSamplesAboveThresh)
+        if (s->counterMovUpThresh > s->minMovSamplesAboveThresh)
         {
-            settings[streamId]->flagMovMinTimeUp = true;
-            settings[streamId]->counterMovDownThresh = 0; //Reset counterMovDownThresh only when there is movement for enough time
+            s->flagMovMinTimeUp = true;
+            s->counterMovDownThresh = 0; //Reset counterMovDownThresh only when there is movement for enough time
         }
-        if (settings[streamId]->counterMovDownThresh > settings[streamId]->minMovSamplesBelowThresh)
+        if (s->counterMovDownThresh > s->minMovSamplesBelowThresh)
         {
-            settings[streamId]->flagMovMinTimeDown = true;
+            s->flagMovMinTimeDown = true;
         }
 
         // Disable plugin...
-        if (settings[streamId]->pluginEnabled && settings[streamId]->flagMovMinTimeUp)
+        if (s->pluginEnabled && s->flagMovMinTimeUp)
         {
-            settings[streamId]->pluginEnabled = false;
-            TTLEventPtr event = settings[streamId]->createEvent (
-                settings[streamId]->movementOutputChannel,
-                getFirstSampleNumberForBlock (streamId) + rmsIdx,
+            s->pluginEnabled = false;
+            TTLEventPtr event = s->createEvent (
+                s->movementOutputChannel,
+                firstSampleInBlock + step.sampleOffset,
                 1);
-            addEvent (event, rmsIdx);
+            addEvent (event, step.sampleOffset);
         }
         // ... or enable plugin
-        if (! settings[streamId]->pluginEnabled && settings[streamId]->flagMovMinTimeDown)
+        if (! s->pluginEnabled && s->flagMovMinTimeDown)
         {
-            settings[streamId]->pluginEnabled = true;
-            TTLEventPtr event = settings[streamId]->createEvent (
-                settings[streamId]->movementOutputChannel,
-                getFirstSampleNumberForBlock (streamId) + rmsIdx,
+            s->pluginEnabled = true;
+            TTLEventPtr event = s->createEvent (
+                s->movementOutputChannel,
+                firstSampleInBlock + step.sampleOffset,
                 0);
-            addEvent (event, rmsIdx);
+            addEvent (event, step.sampleOffset);
         }
-
-        //printf("plugin %d, flagUp %d, flagDown %d, Up %d, Down %d, rms %f, thresh %f\n", pluginEnabled, flagMovMinTimeUp, flagMovMinTimeDown, counterMovUpThresh, counterMovDownThresh, rms, movThreshold);
     }
 }

@@ -14,7 +14,7 @@ jobs:
 
   build-windows:
     if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.base_ref == 'main')
-    runs-on: windows-latest
+    runs-on: windows-2022 # windows-latest now ships VS 2026, which lacks the "Visual Studio 17 2022" generator
     
     steps:
     - uses: actions/checkout@v4
@@ -26,7 +26,7 @@ jobs:
         cmake -G "Visual Studio 17 2022" -A x64 ..
         mkdir Release && cd Release
         curl -L https://openephys.jfrog.io/artifactory/GUI-binaries/Libraries/open-ephys-lib-v1.0.0.zip --output open-ephys-lib.zip
-        unzip open-ephys-lib.zip
+        powershell -Command "Expand-Archive -Path open-ephys-lib.zip -DestinationPath . -Force" # unzip is not on the windows-2022 image
       shell: bash
     - name: configure
       run: |
