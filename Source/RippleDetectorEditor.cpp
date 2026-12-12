@@ -7,7 +7,7 @@ RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
 {
     rippleDetector = (RippleDetector*) parentNode;
 
-    desiredWidth = 450; //Plugin's desired width`
+    desiredWidth = 545; //Plugin's desired width`
 
     int align1 = 10;
 
@@ -79,6 +79,13 @@ RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
     ParameterEditor* minTimeMov = getParameterEditor ("min_time_mov");
     minTimeMov->setLayout (ParameterEditor::Layout::nameOnTop);
     minTimeMov->setSize (90, 34);
+
+    /* Detection method (RMS windows or per-sample Hilbert envelope) */
+    int align5 = 445;
+    addComboBoxParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "det_method", align5, 22);
+    ParameterEditor* detMethod = getParameterEditor ("det_method");
+    detMethod->setLayout (ParameterEditor::Layout::nameOnTop);
+    detMethod->setSize (90, 34);
 }
 
 void RippleDetectorEditor::buttonClicked (Button*)

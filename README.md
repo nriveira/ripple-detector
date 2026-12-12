@@ -12,6 +12,15 @@ The plugin can be added via the Open Ephys GUI's built-in Plugin Installer. Pres
 
 Instructions for using the Ripple Detector plugin are available [here](https://open-ephys.github.io/gui-docs/User-Manual/Plugins/Ripple-Detector.html).
 
+### Detection method
+
+The **Method** menu selects the signal that is compared against the threshold:
+
+- **Hilbert** (default): per-sample amplitude envelope, the magnitude of the analytic signal. The quadrature signal comes from a causal IIR all-pass Hilbert transformer, which adds roughly 1.3 to 1.9 ms of delay across 150 to 250 Hz at any sampling rate (an FIR Hilbert transformer would need about 5 ms for the same band). In this mode the TTL pulse is 4 ms wide.
+- **RMS**: RMS over non-overlapping windows of *RMS Samples* samples (the original method). The TTL pulse lasts one window.
+
+In both modes the threshold is *mean + Ripple Std Dev × std* of the selected signal over the 20 s calibration, and *Time Thresh.* and *Refrac. Time* are counted in samples of the incoming data. The input should already be band-pass filtered to the ripple band. Changing the method starts a new calibration.
+
 ## Building from source
 
 First, follow the instructions on [this page](https://open-ephys.github.io/gui-docs/Developer-Guide/Compiling-the-GUI.html) to build the Open Ephys GUI.
