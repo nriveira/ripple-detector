@@ -4,6 +4,7 @@
 #define CALIBRATION_DURATION_SECONDS 20
 #define VIEWER_FIFO_SECONDS 4.0f
 #define LATENCY_TIMEOUT_SECONDS 0.5 // an onset's stimulus must arrive within this long
+#define DECISION_LOG_CAPACITY 200000 // candidate onsets logged per stream and run (about 5 MB)
 #define MAX_NOISE_CHOICES 1024 // channels a saved noise-channel choice can refer to (see registerParameters)
 
 RippleDetectorSettings::RippleDetectorSettings()
@@ -72,6 +73,53 @@ suppressed (no TTL, no laser trigger) when the noise channel is in an event at t
             0);
     }
 
+    addFloatParameter (
+        Parameter::STREAM_SCOPE,
+        "noise_std",
+        "Noise Std Dev",
+        "Onset threshold of the noise channel, in its own baseline SDs: an onset is vetoed when the noise channel's feature is \
+above its mean + this many SDs at the onset's sample. Lower than the ripple threshold on purpose (default 2, as in \
+ephys_core.causal_swr): a channel that should not see ripples vetoes on common-mode bursts well below a ripple's size.",
+        "SD",
+        2,
+        0.1,
+        100,
+        0.1);
+
+    addCategoricalParameter (
+        Parameter::STREAM_SCOPE,
+        "noise_mode",
+        "Noise Use",
+        "What the noise channel does. Veto: an onset is suppressed when the noise channel is above Noise Std Dev at the same \
+sample. Subtract: the noise channel is subtracted from the ripple channel before filtering and detection (re-referencing \
+to a cortical contact), with no veto. Both: subtract, and veto on the noise channel too. Changing it recalibrates.",
+        { "Veto", "Subtract", "Both" },
+        0);
+
+    /* In-plugin causal filter, applied to the ripple and noise channels before the method */
+    addCategoricalParameter (
+        Parameter::STREAM_SCOPE,
+        "filter",
+        "Filter",
+        "Causal filter applied inside the plugin to the ripple and noise channels before detection. Off: the input is used as \
+it arrives (band-pass it upstream). Notch: only the notches (Notch Hz), for an input already band-passed upstream by a \
+filter without them. Band+Notch: the notches, then a Butterworth band-pass Filt. Low to Filt. High of order Filt. Order. \
+Every filter adds delay: order 2 with notches at 180 and 240 Hz delays a 200 Hz ripple by about 6 ms, order 4 by about \
+10 ms (16 ms at 160 Hz). Changing it recalibrates.",
+        { "Off", "Notch", "Band+Notch" },
+        0);
+
+    addFloatParameter (Parameter::STREAM_SCOPE, "filt_lo", "Filt. Low", "Low edge of the in-plugin band-pass (Filter: Band+Notch)", "Hz", 150, 1, 10000, 1);
+    addFloatParameter (Parameter::STREAM_SCOPE, "filt_hi", "Filt. High", "High edge of the in-plugin band-pass (Filter: Band+Notch)", "Hz", 250, 2, 10000, 1);
+    addIntParameter (Parameter::STREAM_SCOPE, "filt_order", "Filt. Order", "Butterworth order of the in-plugin band-pass (each band edge rolls off at 6 dB/octave per order). Higher is \
+sharper and slower: see Filter.",
+                     2,
+                     1,
+                     6);
+    addStringParameter (Parameter::STREAM_SCOPE, "notch_hz", "Notch Hz", "Notch frequencies of the in-plugin filter, comma-separated (Q 30, about 6 Hz wide at 180 Hz). Default: the \
+3rd and 4th mains harmonics inside the ripple band, 180 and 240 Hz (use 150, 200, 250 on 50 Hz mains). Empty: no notches.",
+                        "180, 240");
+
     addTtlLineParameter (
         Parameter::STREAM_SCOPE,
         "Ripple_Out",
@@ -118,7 +166,9 @@ LaserHAT, is limited by Stim. Lockout and stays high for Stim. Width. Use a line
             "How ripples are detected. RMS: the RMS of each window of RMS Samples above threshold for Time Thresh., a TTL \
 one window long (the original algorithm). Envelope: the rectified signal smoothed over Smoothing, with an onset (Onset Std \
 Dev) and an offset (Offset Std Dev) threshold, a TTL for the ripple's duration (at most Max Duration). TKEO: as Envelope, \
-on the Teager-Kaiser energy x[n]^2 - x[n-1] x[n+1], which favours higher frequencies. Each method has its own baseline, so \
+on the Teager-Kaiser energy x[n]^2 - x[n-1] x[n+1], which favours higher frequencies. Hilbert: as Envelope, on the \
+Hilbert power I^2 + Q^2 from a low-latency all-pass Hilbert transformer (about 1.5 ms), the online form of the detector \
+the 1210 labels were scored with; keep Smoothing under 8 ms. Each method has its own baseline, so \
 switching recalibrates the stream. Pulse (test): detect the leading edge of square test pulses on the Ripple Input channel \
 (from a File Reader recording, or played into saline) and respond exactly as to a ripple (Ripple Output TTL, laser trigger, \
 stimulation latency); it bypasses the noise veto and movement gating.",
@@ -372,9 +422,48 @@ stays high for this long rounded to whole blocks, and for at least one block.",
         "Mov. Detect",
         "If OFF is selected, the mechanism of event blockage based on movement detection is disabled and ripples are not silenced. \
 		If ACC is selected, the RMS of all selected channels is used to calculate the magnitude of the acceleration vector. \
-		If EMG is selected, an input channel is designated",
-        { "OFF", "ACC", "EMG" },
+		If EMG is selected, an input channel is designated. \
+		ACC m/s2: the accelerometer in physical units (e.g. the IMU stream's ACC_X/Y/Z): gravity is removed with a causal 1 Hz \
+		low-pass, and ripples are blocked while the mean dynamic acceleration over Acc. Window is at or above Acc. Thresh. \
+		(no calibration, no SDs).",
+        { "OFF", "ACC", "EMG", "ACC m/s2" },
         0);
+
+    addFloatParameter (
+        Parameter::STREAM_SCOPE,
+        "acc_thresh",
+        "Acc. Thresh.",
+        "ACC m/s2: ripples are blocked while the mean dynamic acceleration (gravity removed) over Acc. Window is at or above \
+this. 1.2 m/s2 over 0.5 s raised the share of real ripples among the detections from 13 % to 46 % on the 1210 labels.",
+        "m/s2",
+        1.2,
+        0.01,
+        100,
+        0.1);
+
+    addFloatParameter (
+        Parameter::STREAM_SCOPE,
+        "acc_window",
+        "Acc. Window",
+        "ACC m/s2: the dynamic acceleration is averaged over this long before each sample (a trailing window, so causal).",
+        "ms",
+        500,
+        10,
+        10000,
+        10);
+
+    addFloatParameter (
+        Parameter::STREAM_SCOPE,
+        "acc_scale",
+        "Acc. Scale",
+        "ACC m/s2: multiplies the movement channels to give m/s2. 1 for the GLANCE IMU stream's ACC_X/Y/Z (already m/s2); \
+9.81 / (volts per g) for an analog accelerometer recorded in volts (Intan aux: about 9.81 / 0.34 = 28.9 for channels in V, \
+0.0289 for channels in mV).",
+        "",
+        1.0,
+        0.000001,
+        1000000,
+        0.001);
 
     addSelectedChannelsParameter (
         Parameter::STREAM_SCOPE,
@@ -477,7 +566,7 @@ void RippleDetector::updateSettings()
             s->methods[(size_t) m]->reset();
 
             s->noiseVetoes[(size_t) m] = std::make_unique<NoiseVeto> (createDetectionMethod (name));
-            s->noiseVetoes[(size_t) m]->setParams (s->params);
+            s->noiseVetoes[(size_t) m]->setParams (s->params, s->noiseSds);
             s->noiseVetoes[(size_t) m]->reset();
         }
         s->viewerFifo.setCapacity (stream->getSampleRate(), VIEWER_FIFO_SECONDS);
@@ -513,6 +602,8 @@ void RippleDetector::updateSettings()
         parameterValueChanged (stream->getParameter ("ripple_input"));
         setChannelChoices (stream, "noise_channel", true, getDataStream (s->rippleSourceStreamId));
         parameterValueChanged (stream->getParameter ("noise_channel"));
+        parameterValueChanged (stream->getParameter ("noise_std"));
+        parameterValueChanged (stream->getParameter ("noise_mode"));
         parameterValueChanged (stream->getParameter ("stim_in"));
         parameterValueChanged (stream->getParameter ("stim_out"));
 
@@ -546,6 +637,11 @@ void RippleDetector::updateSettings()
         parameterValueChanged (stream->getParameter ("mov_std"));
         parameterValueChanged (stream->getParameter ("min_time_st"));
         parameterValueChanged (stream->getParameter ("min_time_mov"));
+        parameterValueChanged (stream->getParameter ("acc_thresh"));
+        parameterValueChanged (stream->getParameter ("acc_window"));
+        parameterValueChanged (stream->getParameter ("acc_scale"));
+        for (auto* name : { "filter", "filt_lo", "filt_hi", "filt_order", "notch_hz" })
+            parameterValueChanged (stream->getParameter (name));
 
         // The detection stream's rate, now that Ripple Input and RMS Samples are known
         updateDetectionRate (streamId);
@@ -679,6 +775,7 @@ void RippleDetector::updateDetectionRate (uint16 streamId)
     s->params.sampleRate = rate;
     s->params.rmsSamples = std::max (1, (int) std::lround (s->rmsSamplesSetting / s->toStreamRate));
     applyParams (streamId);
+    s->filterDirty = true; // the filter is designed for the detection rate
 
     s->pulseParams.sampleRate = rate;
     s->testParamsDirty = true;
@@ -882,6 +979,60 @@ double RippleDetector::getNoiseBaselineStd (uint16 streamId)
     return settings[streamId]->noiseVeto()->getMethod().getBaselineStd();
 }
 
+uint32_t RippleDetector::getMovementBlockedOnsets (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return 0;
+    return settings[streamId]->movementBlockedOnsets.load();
+}
+
+uint32_t RippleDetector::getFiredOnsets (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return 0;
+    return settings[streamId]->firedOnsets.load();
+}
+
+bool RippleDetector::isAccAbsolute (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return false;
+    return settings[streamId]->accAbsolute && settings[streamId]->movSwitchEnabled;
+}
+
+float RippleDetector::getAccScore (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return 0.0f;
+    return settings[streamId]->accScore.load();
+}
+
+double RippleDetector::getAccThreshold (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return 0.0;
+    return settings[streamId]->accSettings.threshold;
+}
+
+String RippleDetector::getFilterDescription (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return "Off";
+
+    const auto& f = settings[streamId]->filterSettings;
+    String text;
+    if (f.bandpass)
+        text << "band-pass " << f.lowHz << "-" << f.highHz << " Hz, order " << f.order;
+    if (! f.notchHz.empty())
+    {
+        text << (text.isEmpty() ? "" : ", ") << "notch";
+        for (double hz : f.notchHz)
+            text << " " << hz;
+        text << " Hz";
+    }
+    return text.isEmpty() ? String ("Off") : text;
+}
+
 uint32_t RippleDetector::getVetoedOnsets (uint16 streamId)
 {
     if (streamId == 0 || getDataStream (streamId) == nullptr)
@@ -1074,6 +1225,10 @@ bool RippleDetector::startAcquisition()
     {
         RippleDetectorSettings* s = settings[stream->getStreamId()];
         s->vetoedOnsets = 0;
+        s->movementBlockedOnsets = 0;
+        s->firedOnsets = 0;
+        s->decisions.prepare (DECISION_LOG_CAPACITY);
+        s->accDirty = true; // the accelerometer veto starts afresh (at rest on its first sample)
         s->stimOutputHigh = false;
         // Each run starts the pulse test afresh (the detector, the counts)
         s->testRestart = true;
@@ -1126,6 +1281,8 @@ bool RippleDetector::stopAcquisition()
         LOGC ("Stim. Output: ", (int) getStimOutputSent(), " sent, ", (int) getStimOutputSuppressed(), " suppressed by the ",
               (float) getParameter ("stim_lockout")->getValue(), " ms stimulation lockout");
 
+    writeDecisionLogs();
+
     return true;
 }
 
@@ -1168,6 +1325,16 @@ void RippleDetector::parameterValueChanged (Parameter* param)
             s->rippleInputChannel = channel;
             s->rippleSourceStreamId = source;
             s->calibrate = true;
+
+            // The noise channel must stay a different channel from the ripple channel
+            if (channel >= 0 && channel == s->noiseInputChannel)
+            {
+                LOGE ("Ripple Input is now the Noise Input channel; Noise Input is set to None");
+                CoreServices::sendStatusMessage ("Ripple Detector: the noise channel must differ from the ripple channel; Noise Input set to None");
+                s->noiseInputChannel = -1;
+                if (! updatingSettings)
+                    getDataStream (streamId)->getParameter ("noise_channel")->setNextValue (0);
+            }
 
             // The noise channel must come from the same stream (in updateSettings() this is done afterwards)
             if (streamChanged && ! updatingSettings)
@@ -1249,6 +1416,73 @@ void RippleDetector::parameterValueChanged (Parameter* param)
             s->noiseInputChannel = channel;
             s->calibrate = true;
         }
+        refreshEditor(); // the viewer shows the noise settings once a channel is chosen
+    }
+    else if (paramName.equalsIgnoreCase ("noise_std"))
+    {
+        s->noiseSds = (float) param->getValue();
+        applyParams (streamId);
+    }
+    else if (paramName.equalsIgnoreCase ("noise_mode"))
+    {
+        const int mode = jlimit (0, 2, ((CategoricalParameter*) param)->getSelectedIndex());
+        if (mode != s->noiseMode.load())
+        {
+            s->noiseMode = mode;
+            s->calibrate = true; // subtracting changes the ripple channel's baseline
+        }
+    }
+    else if (paramName.equalsIgnoreCase ("filter") || paramName.equalsIgnoreCase ("filt_lo") || paramName.equalsIgnoreCase ("filt_hi")
+             || paramName.equalsIgnoreCase ("filt_order") || paramName.equalsIgnoreCase ("notch_hz"))
+    {
+        const DataStream* stream = getDataStream (streamId);
+        const int mode = ((CategoricalParameter*) stream->getParameter ("filter"))->getSelectedIndex();
+
+        RippleBandFilter::Settings f;
+        f.bandpass = mode == 2;
+        f.lowHz = (float) stream->getParameter ("filt_lo")->getValue();
+        f.highHz = (float) stream->getParameter ("filt_hi")->getValue();
+        f.order = (int) stream->getParameter ("filt_order")->getValue();
+        f.notchHz.clear();
+        if (mode > 0)
+        {
+            StringArray tokens;
+            tokens.addTokens (stream->getParameter ("notch_hz")->getValueAsString(), ", ;", "");
+            for (const auto& t : tokens)
+                if (t.trim().isNotEmpty() && t.getDoubleValue() > 0.0)
+                    f.notchHz.push_back (t.getDoubleValue());
+        }
+        if (f.bandpass && f.highHz <= f.lowHz)
+        {
+            LOGE ("Filt. High must be above Filt. Low; the band-pass is off");
+            CoreServices::sendStatusMessage ("Ripple Detector: Filt. High must be above Filt. Low");
+            f.bandpass = false;
+        }
+
+        {
+            const SpinLock::ScopedLockType lock (s->filterLock);
+            s->filterPending = f;
+        }
+        s->filterSettings = f;
+        s->filterDirty = true;
+        if (! updatingSettings)
+            s->calibrate = true; // the filtered signal has another baseline
+        refreshEditor();
+    }
+    else if (paramName.equalsIgnoreCase ("acc_thresh"))
+    {
+        s->accSettings.threshold = (float) param->getValue();
+        s->accDirty = true;
+    }
+    else if (paramName.equalsIgnoreCase ("acc_window"))
+    {
+        s->accSettings.windowMs = (float) param->getValue();
+        s->accDirty = true;
+    }
+    else if (paramName.equalsIgnoreCase ("acc_scale"))
+    {
+        s->accSettings.scale = (float) param->getValue();
+        s->accDirty = true;
     }
     else if (paramName.equalsIgnoreCase ("Ripple_Out"))
     {
@@ -1321,13 +1555,27 @@ void RippleDetector::parameterValueChanged (Parameter* param)
 
         int movementChannelCount = (int) s->movementChannels.size();
 
-        if (s->movSwitch.equalsIgnoreCase ("ACC"))
+        s->accAbsolute = s->movSwitch.equalsIgnoreCase ("ACC m/s2");
+
+        if (s->accAbsolute)
+        {
+            if (! movementChannelCount)
+            {
+                s->movSwitch = "OFF";
+                s->accAbsolute = false;
+                ((CategoricalParameter*) param)->setNextValue (0);
+                showAlertLater (AlertWindow::WarningIcon, "WARNING", "ACC m/s2 needs the accelerometer axes: choose them with Mov. Axes (e.g. the IMU stream's ACC_X, "
+                                                                     "ACC_Y and ACC_Z) or Mov. Input. Switching to OFF until then.");
+            }
+            s->accDirty = true;
+        }
+        else if (s->movSwitch.equalsIgnoreCase ("ACC"))
         {
             String msg;
             if (! movementChannelCount)
             {
                 s->movSwitch = "OFF";
-                ((CategoricalParameter*) param)->setNextValue ("OFF");
+                ((CategoricalParameter*) param)->setNextValue (0); // OFF (a categorical takes the index)
                 msg += "Movement detection via acceleration magnitude requires at least one input channel. ";
                 msg += "Choose up to 3 channels with Mov. Input, or the axes with Mov. Axes for another stream. ";
                 msg += "Switching to OFF until then.";
@@ -1350,7 +1598,7 @@ void RippleDetector::parameterValueChanged (Parameter* param)
             if (movementChannelCount != 1)
             {
                 s->movSwitch = "OFF";
-                ((CategoricalParameter*) param)->setNextValue ("OFF");
+                ((CategoricalParameter*) param)->setNextValue (0); // OFF (a categorical takes the index)
                 msg += "Movement detection via EMG requires exactly one input channel. ";
                 msg += "Choose one channel with Mov. Input, or a single channel with Mov. Axes for another stream. ";
                 msg += "Switching to OFF until then.";
@@ -1475,7 +1723,20 @@ void RippleDetector::process (AudioBuffer<float>& buffer)
             for (size_t m = 0; m < s->methods.size(); m++)
             {
                 s->methods[m]->setParams (s->params);
-                s->noiseVetoes[m]->setParams (s->params);
+                s->noiseVetoes[m]->setParams (s->params, s->noiseSds);
+            }
+        }
+
+        // The in-plugin filter, designed for the detection stream's rate. Skip a block rather than wait
+        // if the message thread is writing the settings right now.
+        if (s->filterDirty.load())
+        {
+            const SpinLock::ScopedTryLockType lock (s->filterLock);
+            if (lock.isLocked())
+            {
+                s->filterDirty = false;
+                s->rippleFilter.configure (s->filterPending, s->params.sampleRate);
+                s->noiseFilter.configure (s->filterPending, s->params.sampleRate);
             }
         }
 
@@ -1512,6 +1773,8 @@ void RippleDetector::process (AudioBuffer<float>& buffer)
             s->flagScratch.resize ((size_t) scratchSamples);
             s->noiseFeatureScratch.resize ((size_t) scratchSamples);
             s->silentScratch.assign ((size_t) scratchSamples, 0.0f);
+            s->rippleWork.resize ((size_t) scratchSamples);
+            s->noiseWork.resize ((size_t) scratchSamples);
         }
 
         // Ripple Input None, or no samples of its stream in this block: nothing to detect on
@@ -1615,6 +1878,8 @@ void RippleDetector::process (AudioBuffer<float>& buffer)
             s->method()->reset();
             s->noiseVeto()->reset();
             s->movBaseline.clear();
+            s->rippleFilter.reset();
+            s->noiseFilter.reset();
 
             if (s->rippleTtlHigh)
                 setRippleTtl (streamId, false, 0, firstSampleInBlock);
@@ -1625,15 +1890,41 @@ void RippleDetector::process (AudioBuffer<float>& buffer)
             processMovement (streamId, buffer, numSamplesInBlock, firstSampleInBlock);
 
         // The noise channel belongs to the same stream as the ripple channel
-        const float* noiseData = s->noiseInputChannel >= 0 ? buffer.getReadPointer (s->noiseInputChannel, 0) : nullptr;
-        processRipples (streamId, rippleData, noiseData, detectSamples, firstSampleInBlock, featureOut, eventOut);
+        const float* noiseInput = s->noiseInputChannel >= 0 ? buffer.getReadPointer (s->noiseInputChannel, 0) : nullptr;
+
+        // What the method sees: the ripple channel, minus the noise channel (Noise Use: Subtract / Both),
+        // through the in-plugin filter; the noise channel through the same filter
+        const float* signal = rippleData;
+        if (noiseInput != nullptr && s->noiseSubtracts())
+        {
+            FloatVectorOperations::subtract (s->rippleWork.data(), rippleData, noiseInput, detectSamples);
+            signal = s->rippleWork.data();
+        }
+        if (s->rippleFilter.isActive())
+        {
+            s->rippleFilter.process (signal, s->rippleWork.data(), detectSamples);
+            signal = s->rippleWork.data();
+        }
+
+        const float* noiseData = nullptr; // the noise channel, when it vetoes
+        if (noiseInput != nullptr && s->noiseVetoesOnsets())
+        {
+            noiseData = noiseInput;
+            if (s->noiseFilter.isActive())
+            {
+                s->noiseFilter.process (noiseInput, s->noiseWork.data(), detectSamples);
+                noiseData = s->noiseWork.data();
+            }
+        }
+
+        processRipples (streamId, signal, noiseData, detectSamples, firstSampleInBlock, featureOut, eventOut);
         s->latency.expire (firstSampleInBlock + numSamplesInBlock);
 
         // The threshold is only defined once calibration has finished
         if (thresholdOut != nullptr && ! s->isCalibrating)
             FloatVectorOperations::fill (thresholdOut, (float) s->method()->getOnsetThreshold(), detectSamples);
 
-        publishFeatures (streamId, rippleData, noiseData, detectSamples);
+        publishFeatures (streamId, signal, noiseData, detectSamples);
 
         if (s->isCalibrating)
         {
@@ -1654,6 +1945,16 @@ void RippleDetector::process (AudioBuffer<float>& buffer)
 
     relayOnsets();
 }
+
+namespace
+{
+/** A method's feature at a block sample, in its baseline SDs */
+double zAt (const DetectionMethod& m, const std::vector<float>& feature, int i)
+{
+    const double sd = m.getBaselineStd();
+    return sd > 0.0 ? ((double) feature[(size_t) i] - m.getBaselineMean()) / sd : DecisionLog::missing();
+}
+} // namespace
 
 void RippleDetector::processRipples (uint16 streamId, const float* rippleData, const float* noiseData, int numSamples, int64 firstSample, float* featureOut, float* eventOut)
 {
@@ -1705,13 +2006,28 @@ void RippleDetector::processRipples (uint16 streamId, const float* rippleData, c
         {
             bool newState = high;
 
-            if (ev.state)
+            if (ev.state && ! high)
             {
                 // Onsets are blocked while movement is detected, and vetoed when
-                // the noise channel is in an event at the same time
-                if (s->pluginEnabled && ! high)
+                // the noise channel is in an event at the same time. Every one is logged.
+                const bool noisy = noiseData != nullptr && noiseVeto->vetoes (ev.sampleIndex);
+
+                DecisionLog::Record rec;
+                rec.sampleNumber = firstSample + s->toStream (ev.sampleIndex);
+                rec.rippleZ = zAt (*method, s->featureScratch, ev.sampleIndex);
+                rec.noiseZ = noiseData != nullptr ? zAt (noiseVeto->getMethod(), s->noiseFeatureScratch, ev.sampleIndex) : DecisionLog::missing();
+                rec.accMean = s->accAbsolute && s->movSwitchEnabled ? (double) s->accScore.load() : DecisionLog::missing();
+                rec.vetoes = (uint8_t) ((noisy ? DecisionLog::NOISE : 0) | (! s->pluginEnabled ? DecisionLog::MOVEMENT : 0));
+                rec.fired = false;
+                rec.stimSent = false;
+
+                if (! s->pluginEnabled)
                 {
-                    if (noiseData != nullptr && noiseVeto->vetoes (ev.sampleIndex))
+                    s->movementBlockedOnsets++;
+                }
+                else
+                {
+                    if (noisy)
                     {
                         s->vetoedOnsets++;
                         for (int k = ev.sampleIndex; k < numSamples && noiseVeto->isNoisy (k); k++)
@@ -1719,7 +2035,9 @@ void RippleDetector::processRipples (uint16 streamId, const float* rippleData, c
                     }
                     else
                     {
-                        setRippleTtl (streamId, true, s->toStream (ev.sampleIndex), firstSample);
+                        rec.stimSent = setRippleTtl (streamId, true, s->toStream (ev.sampleIndex), firstSample);
+                        rec.fired = true;
+                        s->firedOnsets++;
                         newState = true;
 
                         // RMS can only decide once the onset's window is complete; the others decide on the onset sample
@@ -1727,8 +2045,9 @@ void RippleDetector::processRipples (uint16 streamId, const float* rippleData, c
                         s->latency.onsetEmitted (firstSample + s->toStream (ev.sampleIndex), firstSample + s->toStream (decided));
                     }
                 }
+                s->decisions.add (rec);
             }
-            else if (high)
+            else if (! ev.state && high)
             {
                 setRippleTtl (streamId, false, s->toStream (ev.sampleIndex), firstSample);
                 newState = false;
@@ -1882,7 +2201,7 @@ void RippleDetector::publishFeatures (uint16 streamId, const float* rippleData, 
     zScore (*s->method(), s->zScratch.data());
 
     // The noise feature is only read here once the veto has run, so it is z-scored in place
-    if (s->noiseInputChannel >= 0)
+    if (noiseData != nullptr)
         zScore (s->noiseVeto()->getMethod(), s->noiseFeatureScratch.data());
     else
         std::fill (s->noiseFeatureScratch.begin(), s->noiseFeatureScratch.begin() + numSamples, 0.0f);
@@ -1953,9 +2272,10 @@ void RippleDetector::publishSilence (uint16 streamId, int numSamples)
     s->viewerFifo.write (src, s->flagScratch.data(), numSamples);
 }
 
-void RippleDetector::setRippleTtl (uint16 streamId, bool state, int sampleIndex, int64 firstSample)
+bool RippleDetector::setRippleTtl (uint16 streamId, bool state, int sampleIndex, int64 firstSample)
 {
     RippleDetectorSettings* s = settings[streamId];
+    bool stimulated = false;
 
     if (state)
     {
@@ -1974,10 +2294,12 @@ void RippleDetector::setRippleTtl (uint16 streamId, bool state, int sampleIndex,
         // Only a trigger actually sent (not one dropped in the stimulation lockout) is relayed to other streams
         if (sent && firedStreams.size() < firedStreams.capacity())
             firedStreams.push_back (streamId);
+        stimulated = sent;
     }
 
     addEvent (s->createEvent (s->rippleOutputChannel, firstSample + sampleIndex, state), sampleIndex);
     s->rippleTtlHigh = state;
+    return stimulated;
 }
 
 void RippleDetector::processMovement (uint16 streamId, AudioBuffer<float>& buffer, int numSamples, int64 firstSample)
@@ -1998,6 +2320,12 @@ void RippleDetector::processMovement (uint16 streamId, AudioBuffer<float>& buffe
     const double toThisStream = source != nullptr && source->getSampleRate() > 0.0f
                                     ? (double) getDataStream (streamId)->getSampleRate() / (double) source->getSampleRate()
                                     : 1.0;
+
+    if (s->accAbsolute)
+    {
+        processAccelerometerVeto (streamId, buffer, sourceSamples, toThisStream, numSamples, firstSample);
+        return;
+    }
 
     const float* movData = nullptr;
 
@@ -2048,6 +2376,108 @@ void RippleDetector::processMovement (uint16 streamId, AudioBuffer<float>& buffe
         evalMovement (streamId, firstSample, numSamples);
 }
 
+void RippleDetector::processAccelerometerVeto (uint16 streamId, AudioBuffer<float>& buffer, int sourceSamples, double toThisStream, int numSamples, int64 firstSample)
+{
+    RippleDetectorSettings* s = settings[streamId];
+
+    const DataStream* source = s->movSourceStreamId != 0 ? getDataStream (s->movSourceStreamId) : getDataStream (streamId);
+    if (source == nullptr)
+        return;
+
+    if (s->accDirty.exchange (false))
+    {
+        AccelerometerVeto::Settings a = s->accSettings;
+        a.sampleRate = source->getSampleRate();
+        s->accVeto.configure (a);
+    }
+
+    constexpr int MAX_AXES = 16;
+    std::array<const float*, MAX_AXES> axes {};
+    const int numAxes = std::min ((int) s->movementChannels.size(), MAX_AXES);
+    for (int a = 0; a < numAxes; a++)
+        axes[(size_t) a] = buffer.getReadPointer (s->movementChannels[(size_t) a], 0);
+
+    // Sample by sample, so a change of state is placed at the movement sample that caused it
+    // (converted to this stream's samples, to within one movement sample)
+    std::array<const float*, MAX_AXES> at {};
+    for (int i = 0; i < sourceSamples; i++)
+    {
+        for (int a = 0; a < numAxes; a++)
+            at[(size_t) a] = axes[(size_t) a] + i;
+        s->accVeto.process (at.data(), numAxes, 1);
+
+        const bool moving = s->accVeto.isMoving();
+        const int offset = jlimit (0, std::max (0, numSamples - 1), (int) std::lround ((i + 1) * toThisStream) - 1);
+
+        if (moving && s->pluginEnabled)
+        {
+            s->pluginEnabled = false;
+            addEvent (s->createEvent (s->movementOutputChannel, firstSample + offset, true), offset);
+
+            // Do not leave the ripple line high while detection is blocked
+            if (s->rippleTtlHigh)
+                setRippleTtl (streamId, false, offset, firstSample);
+        }
+        else if (! moving && ! s->pluginEnabled)
+        {
+            s->pluginEnabled = true;
+            addEvent (s->createEvent (s->movementOutputChannel, firstSample + offset, false), offset);
+        }
+    }
+
+    s->accScore = (float) s->accVeto.getScore();
+}
+
+void RippleDetector::writeDecisionLogs()
+{
+    // Beside the recording when one was made this run, else in the recording parent directory
+    File dir = CoreServices::getRecordingParentDirectory();
+    const File recording = dir.getChildFile (CoreServices::getRecordingDirectoryName());
+    if (recording.isDirectory())
+        dir = recording;
+    if (! dir.isDirectory())
+        dir = File::getSpecialLocation (File::userDocumentsDirectory);
+
+    const String stamp = Time::getCurrentTime().formatted ("%Y-%m-%d_%H-%M-%S");
+
+    for (auto stream : getDataStreams())
+    {
+        RippleDetectorSettings* s = settings[stream->getStreamId()];
+        const auto& records = s->decisions.getRecords();
+        if (records.empty() && s->decisions.getDropped() == 0)
+            continue;
+
+        // The settings the decisions were made with, as comment lines
+        String header;
+        header << "# Ripple Detector " << String (getNodeId()) << ", stream " << stream->getName() << ", " << stamp << "\n";
+        header << "# method " << s->method()->getName() << ", onset " << s->params.onsetSds << " SD, offset " << s->params.offsetSds
+               << " SD, time thresh " << s->params.minDurationMs << " ms, smoothing " << s->params.smoothingMs
+               << " ms, refractory " << s->params.refractoryMs << " ms, detection rate " << s->detectionRate << " Hz\n";
+        header << "# filter " << getFilterDescription (stream->getStreamId()) << "\n";
+        header << "# noise channel " << (s->noiseInputChannel >= 0 ? String (s->noiseInputChannel) : String ("none"))
+               << " (global index), use " << stream->getParameter ("noise_mode")->getValueAsString() << ", threshold " << s->noiseSds << " SD\n";
+        header << "# movement " << s->movSwitch;
+        if (s->accAbsolute)
+            header << ", threshold " << s->accSettings.threshold << " m/s2 over " << s->accSettings.windowMs
+                   << " ms, gravity low-pass " << s->accSettings.gravityHz << " Hz, scale " << s->accSettings.scale;
+        header << "\n";
+        if (s->decisions.getDropped() > 0)
+            header << "# " << (int) s->decisions.getDropped() << " later records were dropped (log full)\n";
+
+        String name = stream->getName().retainCharacters ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_");
+        const File file = dir.getChildFile ("RippleDetector" + String (getNodeId()) + "_" + name + "_decisions_" + stamp + ".csv");
+
+        if (s->decisions.writeCsv (file.getFullPathName().toStdString(), stream->getSampleRate(), header.toStdString()))
+        {
+            LOGC ("Ripple decisions (", stream->getName(), "): ", (int) s->firedOnsets.load(), " fired, ", (int) s->vetoedOnsets.load(), " vetoed by the noise channel, ", (int) s->movementBlockedOnsets.load(), " blocked by movement; written to ", file.getFullPathName());
+        }
+        else
+        {
+            LOGE ("Could not write the ripple decision log to ", file.getFullPathName());
+        }
+    }
+}
+
 // Calculate the RMS of data from position initIndex (included) to endIndex (not included)
 double RippleDetector::calculateRms (const float* data, int initIndex, int endIndex)
 {
@@ -2072,7 +2502,17 @@ void RippleDetector::logCalibration (uint16 streamId)
     if (s->params.adaptiveBaseline)
         LOGC ("Ripple channel -> adaptive baseline, tau = ", s->params.adaptTauSeconds, " s");
 
-    if (s->movSwitchEnabled)
+    if (s->rippleFilter.isActive())
+        LOGC ("Ripple channel -> in-plugin filter: ", getFilterDescription (streamId));
+
+    if (s->noiseInputChannel >= 0)
+        LOGC ("Noise channel -> ", s->noiseVetoesOnsets() ? "veto above " + String (s->noiseSds) + " SD" : String ("no veto"), s->noiseSubtracts() ? ", subtracted from the ripple channel" : "");
+
+    if (s->movSwitchEnabled && s->accAbsolute)
+    {
+        LOGC ("Movement -> ACC m/s2: blocked while the mean dynamic acceleration over ", s->accSettings.windowMs, " ms is at or above ", s->accSettings.threshold, " m/s2 (scale ", s->accSettings.scale, ")");
+    }
+    else if (s->movSwitchEnabled)
     {
         String movSwitchStr = s->movSwitch.equalsIgnoreCase ("EMG") ? "EMG" : "Accel. Magnit.";
 

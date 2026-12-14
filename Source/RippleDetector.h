@@ -8,11 +8,14 @@
 #include <string>
 #include <vector>
 
+#include "DetectionMethods/AccelerometerVeto.h"
+#include "DetectionMethods/CausalFilter.h"
+#include "DetectionMethods/DecisionLog.h"
 #include "DetectionMethods/DetectionMethod.h"
 #include "DetectionMethods/DetectionMethodFactory.h"
 #include "DetectionMethods/NoiseVeto.h"
-#include "FeatureFifo.h"
 #include "DetectionMethods/PulseEdgeDetector.h"
+#include "FeatureFifo.h"
 #include "LaserTrigger.h"
 #include "StimLatencyMeter.h"
 #include "TriggerLockout.h"
@@ -79,6 +82,26 @@ public:
     int noiseInputChannel { -1 }; // Global index of the noise channel, -1 if none
     std::vector<float> noiseFeatureScratch; // Noise channel feature values for the block
     std::atomic<uint32_t> vetoedOnsets { 0 }; // Onsets suppressed by the noise channel this run
+    double noiseSds { 2.0 }; // "noise_std": the noise channel's own onset threshold, in its baseline SDs
+    static constexpr int NOISE_VETO = 0, NOISE_SUBTRACT = 1, NOISE_BOTH = 2;
+    std::atomic<int> noiseMode { NOISE_VETO }; // "noise_mode": veto on it, subtract it from the ripple channel, or both
+    bool noiseVetoesOnsets() const { return noiseMode.load() != NOISE_SUBTRACT; }
+    bool noiseSubtracts() const { return noiseMode.load() != NOISE_VETO; }
+
+    // --- In-plugin causal filter (ripple and noise channels, before the method) ---
+    RippleBandFilter::Settings filterSettings; // "filter", "filt_lo", "filt_hi", "filt_order", "notch_hz" (message thread)
+    RippleBandFilter::Settings filterPending; // handed to the audio thread with filterDirty
+    SpinLock filterLock; // guards filterPending (its notch list is a vector)
+    std::atomic<bool> filterDirty { true };
+    RippleBandFilter rippleFilter; // audio thread
+    RippleBandFilter noiseFilter;
+    std::vector<float> rippleWork; // the ripple channel after subtraction / filtering
+    std::vector<float> noiseWork; // the noise channel after filtering
+
+    // --- Decision log: every candidate onset with the values each veto looked at ---
+    DecisionLog decisions;
+    std::atomic<uint32_t> movementBlockedOnsets { 0 }; // Onsets blocked by movement detection this run
+    std::atomic<uint32_t> firedOnsets { 0 }; // Onsets that raised the ripple TTL this run
 
     // --- Stimulation latency ---
     int stimInputLine { -1 }; // Digital input line carrying the stimulus controller's trigger, -1 if none
@@ -154,6 +177,13 @@ public:
 
     double getMovThreshold() const { return movBaseline.getMean() + movSds * movBaseline.getStd(); }
 
+    // --- ACC m/s2: absolute accelerometer veto (gravity removed, mean over a trailing window) ---
+    bool accAbsolute { false }; // Mov. Detect is "ACC m/s2"
+    AccelerometerVeto accVeto; // audio thread
+    AccelerometerVeto::Settings accSettings; // "acc_thresh", "acc_window", "acc_scale" (message thread)
+    std::atomic<bool> accDirty { true };
+    std::atomic<float> accScore { 0.0f }; // the last score, m/s^2 (for the log and the viewer)
+
     // TTL event channel
     EventChannel* eventChannel { nullptr };
 };
@@ -214,6 +244,18 @@ public:
 
     /** Ripple onsets vetoed by the noise channel since acquisition started */
     uint32_t getVetoedOnsets (uint16 streamId);
+
+    /** Ripple onsets blocked by movement detection, and onsets that fired, since acquisition started */
+    uint32_t getMovementBlockedOnsets (uint16 streamId);
+    uint32_t getFiredOnsets (uint16 streamId);
+
+    /** True while Mov. Detect is ACC m/s2, and its current score (m/s^2) and threshold */
+    bool isAccAbsolute (uint16 streamId);
+    float getAccScore (uint16 streamId);
+    double getAccThreshold (uint16 streamId);
+
+    /** A description of the in-plugin filter ("Off", or the band and notches) */
+    String getFilterDescription (uint16 streamId);
 
     /** Digital input line of the stimulus trigger (-1 if none), and the latency measured against it this run */
     int getStimInputLine (uint16 streamId);
@@ -358,8 +400,15 @@ private:
     /** Computes movement RMS windows for one block and updates pluginEnabled */
     void processMovement (uint16 streamId, AudioBuffer<float>& buffer, int numSamples, int64 firstSample);
 
-    /** Emits a ripple TTL edge, tracking the line state */
-    void setRippleTtl (uint16 streamId, bool state, int sampleIndex, int64 firstSample);
+    /** Emits a ripple TTL edge, tracking the line state; for a rising edge, returns whether a stimulus
+        (laser trigger or Stim. Output pulse) went out rather than being dropped in Stim. Lockout */
+    bool setRippleTtl (uint16 streamId, bool state, int sampleIndex, int64 firstSample);
+
+    /** ACC m/s2: runs the accelerometer veto over the block's movement samples and blocks / unblocks detection */
+    void processAccelerometerVeto (uint16 streamId, AudioBuffer<float>& buffer, int sourceSamples, double toThisStream, int numSamples, int64 firstSample);
+
+    /** Writes each stream's decision log as CSV beside the recording (stopAcquisition) */
+    void writeDecisionLogs();
 
     /** Logs the baseline statistics after calibration */
     void logCalibration (uint16 streamId);
