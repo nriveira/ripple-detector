@@ -1,4 +1,5 @@
 #include "RippleDetector.h"
+#include "AccAxes.h"
 #include "RippleDetectorEditor.h"
 
 #define CALIBRATION_DURATION_SECONDS 20
@@ -1136,6 +1137,43 @@ void RippleDetector::setMovementAxes (uint16 streamId, const StringArray& names)
             p->setNextValue (names.joinIntoString (AXES_SEPARATOR));
 }
 
+void RippleDetector::autoSelectAccAxes (uint16 streamId)
+{
+    // Only when the user has just picked another stream and has no axes yet: a saved or hand-picked
+    // choice is never replaced.
+    RippleDetectorSettings* s = settings[streamId];
+    const DataStream* stream = getDataStream (streamId);
+    const DataStream* source = getDataStream (s->movSourceStreamId);
+    if (stream == nullptr || source == nullptr || s->movSourceStreamId == 0 || ! getMovementAxes (streamId).isEmpty())
+        return;
+
+    std::vector<std::string> names;
+    for (auto* c : source->getContinuousChannels())
+        names.push_back (c->getName().toStdString());
+
+    const std::vector<std::string> axes = findAccAxes (names);
+    if (axes.empty())
+        return;
+
+    StringArray chosen;
+    for (const auto& a : axes)
+        chosen.add (String (a));
+
+    // Not undoable: this follows the user's Mov. Source change. Each call applies at once and runs its own
+    // handler (mov_channels updates the movement channels, so mov_detect then finds them).
+    if (auto* p = stream->getParameter ("mov_channels"))
+        p->setNextValue (chosen.joinIntoString (AXES_SEPARATOR), false);
+
+    // Turn the absolute accelerometer veto on if movement detection is off
+    auto* detect = (CategoricalParameter*) stream->getParameter ("mov_detect");
+    if (detect != nullptr && detect->getSelectedIndex() == 0)
+    {
+        const int accAbsoluteIndex = detect->getCategories().indexOf ("ACC m/s2");
+        if (accAbsoluteIndex > 0)
+            detect->setNextValue (accAbsoluteIndex, false);
+    }
+}
+
 FeatureFifo* RippleDetector::getFeatureFifo (uint16 streamId)
 {
     if (streamId == 0 || getDataStream (streamId) == nullptr)
@@ -1664,6 +1702,7 @@ void RippleDetector::parameterValueChanged (Parameter* param)
         if (! updatingSettings)
         {
             setMovementSourceChoices (getDataStream (streamId));
+            autoSelectAccAxes (streamId);
             updateMovementChannels (streamId);
             refreshEditor();
         }
