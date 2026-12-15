@@ -17,6 +17,12 @@
 
     Only the onset's own sample counts, so the veto never delays a stimulus.
 
+    The noise channel has its own onset threshold, Noise Std Dev (default 2 SD,
+    as ephys_core.causal_swr's noise_threshold_sd): a channel that should not see
+    ripples is vetoing on a common-mode burst that is still well below a ripple's
+    threshold. On the 1210 labels the noise channel's power at the onset was the
+    best single cue for a false detection (AUC 0.71).
+
     The noise side does not also have to satisfy the minimum duration: the
     signal onset already did. With the two channels' backgrounds differing,
     the noise channel often completes its own duration one window after the
@@ -30,11 +36,16 @@ class NoiseVeto
 public:
     explicit NoiseVeto (std::unique_ptr<DetectionMethod> m) : method (std::move (m)) {}
 
-    /** Takes the signal channel's settings */
-    void setParams (DetectionParams signalParams)
+    /** Takes the signal channel's settings, with the noise channel's own onset threshold (SDs; <= 0: the signal's) */
+    void setParams (DetectionParams signalParams, double noiseSds = 0.0)
     {
         signalParams.refractoryMs = 0;
         signalParams.minDurationMs = 0;
+        if (noiseSds > 0.0)
+        {
+            signalParams.onsetSds = noiseSds;
+            signalParams.offsetSds = std::min (signalParams.offsetSds, noiseSds);
+        }
         method->setParams (signalParams);
     }
 
@@ -50,6 +61,8 @@ public:
     }
 
     void finishCalibration() { method->finishCalibration(); }
+
+    void setCalibrationIncludes (bool include) { method->setCalibrationIncludes (include); }
 
     /** Runs detection on the noise channel's block; call before vetoes() for that block */
     void process (const float* noise, int numSamples, float* featureOut = nullptr)

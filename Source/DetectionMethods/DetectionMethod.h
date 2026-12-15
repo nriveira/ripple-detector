@@ -26,6 +26,7 @@ struct DetectionParams
     int refractoryMs { 140 }; // "refr_time": no new events for this long after an event
     int rmsSamples { 128 }; // "rms_samples": window length for RMS-based methods
     double smoothingMs { 5.0 }; // "smooth_ms": moving-average window for per-sample feature methods
+    double hilbertMs { 0.0 }; // "hilbert_ms": Hilbert transformer length; 0 = the all-pass IIR, > 0 = an FIR of this length
 
     bool adaptiveBaseline { false }; // "baseline": keep updating the baseline after calibration
     double adaptTauSeconds { 60.0 }; // "adapt_tau": time constant of the adaptive baseline
@@ -152,6 +153,13 @@ public:
         If featureOut is not null, the per-sample feature value is written to it. */
     virtual void process (const float* data, int numSamples, std::vector<DetectionEvent>& events, float* featureOut = nullptr) = 0;
 
+    /** Whether the next calibrate() calls add to the baseline, and process() calls update an adaptive baseline.
+        When false the feature is still computed (filters, smoothing and the Hilbert transformer keep running), but
+        its values are left out of the baseline: the host uses this to calibrate (and adapt) on immobile stretches
+        only, adding them up across the calibration. */
+    void setCalibrationIncludes (bool include) { calibrationIncludes = include; }
+    bool getCalibrationIncludes() const { return calibrationIncludes; }
+
     /** True while an event is ongoing (TTL high) */
     bool isEventActive() const { return eventActive; }
 
@@ -197,6 +205,7 @@ protected:
     BaselineStats baseline;
 
     int64_t samplesProcessed { 0 }; // absolute sample counter since reset()
+    bool calibrationIncludes { true }; // calibrate() adds to the baseline (setCalibrationIncludes)
     bool eventActive { false };
     int64_t refractoryUntil { -1 };
 };

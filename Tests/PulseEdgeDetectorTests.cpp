@@ -158,7 +158,7 @@ void checkOnePerPulse (const std::string& name, const Result& r, const std::vect
     int64_t worst = 0;
     for (size_t k = 0; k < std::min (r.onsets.size(), pulses.size()); k++)
     {
-        worst = std::max (worst, std::llabs (r.onsets[k].edge - pulses[k].start));
+        worst = std::max (worst, (int64_t) std::llabs (r.onsets[k].edge - pulses[k].start));
         check (r.onsets[k].decision >= r.onsets[k].edge, name + ": decision not before the edge");
     }
     check (worst <= tolerance, name + ": edge within " + std::to_string (tolerance) + " samples (worst " + std::to_string (worst) + ")");

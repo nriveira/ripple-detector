@@ -204,10 +204,19 @@ RippleDetectorCanvas::RippleDetectorCanvas (RippleDetector* processor_) : Visual
     addParameterRow ("time_thresh", false);
     addParameterRow ("refr_time", false);
     addParameterRow ("smooth_ms", false);
+    addParameterRow ("hilbert_ms", false);
     addParameterRow ("max_dur", false);
     addParameterRow ("rms_samples", false);
     addParameterRow ("baseline", true);
     addParameterRow ("adapt_tau", false);
+    addParameterRow ("filter", true);
+    addParameterRow ("filt_lo", false);
+    addParameterRow ("filt_hi", false);
+    addParameterRow ("filt_order", false);
+    addParameterRow ("notch_hz", false);
+    addParameterRow ("calib_on", true);
+    addParameterRow ("noise_mode", true);
+    addParameterRow ("noise_std", false);
 
     calibrateButton = std::make_unique<UtilityButton> ("CALIBRATE");
     calibrateButton->setRadius (3.0f);
@@ -366,6 +375,10 @@ void RippleDetectorCanvas::updateCalibrationInfo()
         const int percent = (int) std::round (100.0f * std::max (0.0f, processor->getCalibrationProgress (streamId)));
         text = "Calibrating " + processor->getMethodName (streamId) + " (" + String (percent)
                + "% of 20 s).\nNo ripples are reported until this finishes.";
+        if (processor->isCalibrationGated (streamId))
+            text += "\nImmobile only: " + String (processor->getCalibrationUsedSeconds (streamId), 1) + " s used of "
+                    + String (processor->getCalibrationElapsedSeconds (streamId), 1) + " s"
+                    + (processor->getAccScore (streamId) >= processor->getAccThreshold (streamId) ? " (moving: waiting)" : "");
     }
     else if (const DetectionParams* params = processor->getStreamParams (streamId))
     {
@@ -386,6 +399,16 @@ void RippleDetectorCanvas::updateCalibrationInfo()
                 text += "\nNoise " + name + ": mean " + String (noiseMean, name == "TKEO" ? 6 : 2) + ", SD " + String (noiseSd, name == "TKEO" ? 6 : 2)
                         + "\nVetoed by noise: " + String ((int) processor->getVetoedOnsets (streamId));
             }
+
+            if (processor->getFilterDescription (streamId) != "Off")
+                text += "\nFilter: " + processor->getFilterDescription (streamId);
+
+            if (processor->isAccAbsolute (streamId))
+                text += "\nMovement: " + String (processor->getAccScore (streamId), 2) + " m/s2 (block at "
+                        + String (processor->getAccThreshold (streamId), 2) + ")";
+
+            text += "\nOnsets fired: " + String ((int) processor->getFiredOnsets (streamId))
+                    + ", blocked by movement: " + String ((int) processor->getMovementBlockedOnsets (streamId));
 
             text += latencyAndLaserText();
         }
@@ -416,6 +439,9 @@ void RippleDetectorCanvas::updateParameterVisibility()
         if (auto* ed = getParameterEditor (name))
             ed->setVisible (hysteresis);
 
+    if (auto* ed = getParameterEditor ("hilbert_ms"))
+        ed->setVisible (! pulse && processor->getMethodName (currentStreamId()).equalsIgnoreCase ("Hilbert"));
+
     bool adaptive = false;
     if (auto* stream = processor->getDataStream (currentStreamId()))
         if (auto* p = stream->getParameter ("baseline"))
@@ -423,6 +449,30 @@ void RippleDetectorCanvas::updateParameterVisibility()
 
     if (auto* ed = getParameterEditor ("adapt_tau"))
         ed->setVisible (adaptive && ! pulse);
+
+    // The in-plugin filter's settings while it is on (band edges and order only for Band+Notch)
+    int filterMode = 0;
+    bool hasNoise = false;
+    if (auto* stream = processor->getDataStream (currentStreamId()))
+    {
+        if (auto* p = stream->getParameter ("filter"))
+            filterMode = ((CategoricalParameter*) p)->getSelectedIndex();
+        if (auto* p = stream->getParameter ("noise_channel"))
+            hasNoise = ((CategoricalParameter*) p)->getSelectedIndex() > 0;
+    }
+
+    if (auto* ed = getParameterEditor ("filter"))
+        ed->setVisible (! pulse);
+    for (auto* name : { "filt_lo", "filt_hi", "filt_order" })
+        if (auto* ed = getParameterEditor (name))
+            ed->setVisible (! pulse && filterMode == 2);
+    if (auto* ed = getParameterEditor ("notch_hz"))
+        ed->setVisible (! pulse && filterMode > 0);
+
+    // The noise channel's settings once one is chosen (it is picked in the editor)
+    for (auto* name : { "noise_mode", "noise_std" })
+        if (auto* ed = getParameterEditor (name))
+            ed->setVisible (! pulse && hasNoise);
 
     resized();
 }

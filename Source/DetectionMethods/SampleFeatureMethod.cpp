@@ -49,7 +49,8 @@ void SampleFeatureMethod::calibrate (const float* data, int numSamples, float* f
     for (int i = 0; i < numSamples; i++)
     {
         const double feature = smooth (computeFeature (data[i]));
-        baseline.accumulate (feature);
+        if (calibrationIncludes)
+            baseline.accumulate (feature);
 
         if (featureOut != nullptr)
             featureOut[i] = (float) feature;
@@ -82,7 +83,7 @@ void SampleFeatureMethod::process (const float* data, int numSamples, std::vecto
             {
                 samplesAboveOnset = 0;
 
-                if (alpha > 0.0)
+                if (alpha > 0.0 && calibrationIncludes)
                     baseline.adapt (feature, alpha);
             }
 

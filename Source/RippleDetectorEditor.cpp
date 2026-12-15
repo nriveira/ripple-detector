@@ -319,6 +319,15 @@ RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
     minTimeMov->setLayout (ParameterEditor::Layout::nameOnTop);
     minTimeMov->setSize (90, 34);
 
+    // ACC m/s2 takes the place of the SD threshold and the minimum times (updateMethodView)
+    for (auto [name, y] : { std::pair<const char*, int> { "acc_thresh", 22 }, { "acc_window", 57 }, { "acc_scale", 92 } })
+    {
+        addTextBoxParameterEditor (Parameter::STREAM_SCOPE, name, col5, y);
+        ParameterEditor* ed = getParameterEditor (name);
+        ed->setLayout (ParameterEditor::Layout::nameOnTop);
+        ed->setSize (90, 34);
+    }
+
     updateMethodView();
 }
 
@@ -549,13 +558,24 @@ void RippleDetectorEditor::updateMethodView()
     // Movement settings only matter while movement detection is on. Mov. Input
     // stays visible: channels must be chosen before ACC / EMG can be selected.
     bool movement = false;
+    bool accAbsolute = false;
     if (auto* stream = rippleDetector->getDataStream (getCurrentStream()))
         if (auto* p = stream->getParameter ("mov_detect"))
+        {
             movement = ! p->getValueAsString().equalsIgnoreCase ("OFF");
+            accAbsolute = p->getValueAsString().equalsIgnoreCase ("ACC m/s2");
+        }
 
-    for (auto* name : { "Mov_Out", "mov_std", "min_time_st", "min_time_mov" })
+    if (auto* ed = getParameterEditor ("Mov_Out"))
+        ed->setVisible (movement);
+
+    for (auto* name : { "mov_std", "min_time_st", "min_time_mov" })
         if (auto* ed = getParameterEditor (name))
-            ed->setVisible (movement);
+            ed->setVisible (movement && ! accAbsolute);
+
+    for (auto* name : { "acc_thresh", "acc_window", "acc_scale" })
+        if (auto* ed = getParameterEditor (name))
+            ed->setVisible (accAbsolute);
 
     // The channel drop-downs' entries are the stream's channel names, set in the processor's updateSettings()
     for (auto* name : { "ripple_input", "noise_channel", "mov_source" })
