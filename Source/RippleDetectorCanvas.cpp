@@ -204,6 +204,7 @@ RippleDetectorCanvas::RippleDetectorCanvas (RippleDetector* processor_) : Visual
     addParameterRow ("time_thresh", false);
     addParameterRow ("refr_time", false);
     addParameterRow ("smooth_ms", false);
+    addParameterRow ("hilbert_ms", false);
     addParameterRow ("max_dur", false);
     addParameterRow ("rms_samples", false);
     addParameterRow ("baseline", true);
@@ -432,6 +433,9 @@ void RippleDetectorCanvas::updateParameterVisibility()
     for (auto* name : { "ripple_std_off", "smooth_ms", "max_dur" })
         if (auto* ed = getParameterEditor (name))
             ed->setVisible (hysteresis);
+
+    if (auto* ed = getParameterEditor ("hilbert_ms"))
+        ed->setVisible (! pulse && processor->getMethodName (currentStreamId()).equalsIgnoreCase ("Hilbert"));
 
     bool adaptive = false;
     if (auto* stream = processor->getDataStream (currentStreamId()))

@@ -3,6 +3,8 @@
 
 #include "SampleFeatureMethod.h"
 
+#include <vector>
+
 /**
     Causal, low-latency Hilbert transformer built from two parallel chains of
     second-order all-pass sections (Olli Niemitalo's 90-degree phase difference
@@ -72,6 +74,75 @@ private:
 };
 
 /**
+    FIR Hilbert transformer of odd length N: a Hamming-windowed ideal transformer (2 / (pi k) at odd
+    offsets k, 0 at even ones), with the input delayed by (N - 1) / 2 samples as the in-phase part, as in
+    ephys_core.causal_swr (which designs its taps with remez; the window design is close and needs no
+    optimiser). Its delay is half its length at every frequency. From 10 ms on, the power is flat across
+    150-250 Hz at any rate; shorter windows ripple (6 ms: a 150 Hz ripple's power swings between 0.63 and
+    1 of its value, 4 ms: 0.35 to 1), so the all-pass IIR is the low-latency choice.
+*/
+class FirHilbert
+{
+public:
+    /** Designs a transformer covering lengthMs at sampleRate (at least 3 taps) */
+    void configure (double lengthMs, double sampleRate)
+    {
+        const int half = std::max (1, (int) std::lround (lengthMs / 1000.0 * sampleRate / 2.0));
+        const int n = 2 * half + 1;
+        taps.clear();
+        offsets.clear();
+        for (int j = 0; j < n; j++)
+        {
+            const int k = j - half;
+            if (k % 2 == 0)
+                continue; // the ideal transformer is zero at even offsets
+            const double w = 0.54 - 0.46 * std::cos (2.0 * PI * j / (n - 1));
+            taps.push_back (2.0 / (PI * k) * w);
+            offsets.push_back (j);
+        }
+        delay = half;
+        history.assign ((size_t) n, 0.0);
+        pos = 0;
+    }
+
+    void reset()
+    {
+        std::fill (history.begin(), history.end(), 0.0);
+        pos = 0;
+    }
+
+    void process (double x, double& inPhase, double& quadrature)
+    {
+        const int n = (int) history.size();
+        history[(size_t) pos] = x; // history[pos] is x[t], history[pos - j] is x[t - j]
+        double q = 0.0;
+        for (size_t i = 0; i < taps.size(); i++)
+        {
+            int idx = pos - offsets[i];
+            if (idx < 0)
+                idx += n;
+            q += taps[i] * history[(size_t) idx];
+        }
+        int d = pos - delay;
+        if (d < 0)
+            d += n;
+        inPhase = history[(size_t) d];
+        quadrature = q;
+        pos = (pos + 1) % n;
+    }
+
+    int getDelaySamples() const { return delay; }
+
+private:
+    static constexpr double PI = 3.14159265358979323846;
+    std::vector<double> taps;
+    std::vector<int> offsets;
+    std::vector<double> history { 0.0 };
+    int delay { 0 };
+    int pos { 0 };
+};
+
+/**
     Hilbert power, I^2 + Q^2 of the band-passed signal, smoothed by a trailing moving
     average of 'Smoothing' ms, with the same dual-threshold detection as Envelope and TKEO.
 
@@ -79,6 +150,10 @@ private:
     and 8 ms smoothing; the hand-labelled 1210 ripples were scored with it). Thresholds are
     SDs of the power, a skewed signal, so 4-5 SD here is not 4-5 SD of Envelope.
     Keep Smoothing short (under 8 ms): half the window adds to the detection latency.
+
+    'Hilbert Win.' (hilbertMs) chooses the transformer: 0 (the default) is the all-pass IIR above, about
+    1.5 ms of delay; a length in ms selects an FIR transformer of that length instead (causal_swr's
+    default is 12 ms), which delays the onset by half its length.
 */
 class HilbertMethod : public SampleFeatureMethod
 {
@@ -89,14 +164,42 @@ protected:
     double computeFeature (float sample) override
     {
         double i, q;
-        hilbert.process ((double) sample, i, q);
+        if (useFir)
+            fir.process ((double) sample, i, q);
+        else
+            hilbert.process ((double) sample, i, q);
         return i * i + q * q;
     }
 
-    void resetFeature() override { hilbert.reset(); }
+    void resetFeature() override
+    {
+        hilbert.reset();
+        fir.reset();
+    }
+
+    void paramsChanged() override
+    {
+        SampleFeatureMethod::paramsChanged();
+
+        // Redesign only when the length or rate changes (setParams is called for every parameter)
+        const bool wantFir = params.hilbertMs > 0.0;
+        if (wantFir != useFir || (wantFir && (params.hilbertMs != firMs || params.sampleRate != firRate)))
+        {
+            useFir = wantFir;
+            firMs = params.hilbertMs;
+            firRate = params.sampleRate;
+            if (useFir)
+                fir.configure (firMs, firRate);
+            hilbert.reset();
+        }
+    }
 
 private:
     AllPassHilbert hilbert;
+    FirHilbert fir;
+    bool useFir { false };
+    double firMs { 0.0 };
+    double firRate { 0.0 };
 };
 
 #endif

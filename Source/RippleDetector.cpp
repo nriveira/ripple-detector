@@ -278,12 +278,27 @@ shorter than the gap between them.",
         Parameter::STREAM_SCOPE,
         "smooth_ms",
         "Smoothing",
-        "Envelope and TKEO: length of the moving average applied to the rectified signal or the energy. Longer is steadier \
-but responds later.",
+        "Envelope, TKEO and Hilbert: length of the moving average applied to the rectified signal, the energy or the \
+Hilbert power. Longer is steadier but responds later (by half its length).",
         "ms",
         5,
         0,
         1000,
+        0.5);
+
+    addFloatParameter (
+        Parameter::STREAM_SCOPE,
+        "hilbert_ms",
+        "Hilbert Win.",
+        "Hilbert: length of the Hilbert transformer. 0 (default): the low-latency all-pass IIR transformer, about 1.5 ms of \
+delay across 150-250 Hz. A length in ms: an FIR Hilbert transformer of that length (Hamming-windowed; ephys_core.causal_swr \
+uses 12 ms), which delays the onset by half its length. From 10 ms on its power is flat across 150-250 Hz; shorter \
+windows ripple (at 6 ms the power of a 150 Hz ripple swings between 63 and 100 %), so for low latency use 0. Changing it \
+recalibrates.",
+        "ms",
+        0,
+        0,
+        100,
         0.5);
 
     addFloatParameter (
@@ -624,6 +639,7 @@ void RippleDetector::updateSettings()
         parameterValueChanged (stream->getParameter ("refr_time"));
         parameterValueChanged (stream->getParameter ("rms_samples"));
         parameterValueChanged (stream->getParameter ("smooth_ms"));
+        parameterValueChanged (stream->getParameter ("hilbert_ms"));
         parameterValueChanged (stream->getParameter ("ripple_std_off"));
         parameterValueChanged (stream->getParameter ("max_dur"));
         parameterValueChanged (stream->getParameter ("feature_out"));
@@ -1507,6 +1523,17 @@ void RippleDetector::parameterValueChanged (Parameter* param)
     {
         s->params.smoothingMs = (float) param->getValue();
         applyParams (streamId);
+    }
+    else if (paramName.equalsIgnoreCase ("hilbert_ms"))
+    {
+        const double ms = (float) param->getValue();
+        if (ms != s->params.hilbertMs)
+        {
+            s->params.hilbertMs = ms;
+            applyParams (streamId);
+            if (! updatingSettings)
+                s->calibrate = true; // another transformer, another baseline
+        }
     }
     else if (paramName.equalsIgnoreCase ("ripple_std_off"))
     {
@@ -2452,7 +2479,7 @@ void RippleDetector::writeDecisionLogs()
         header << "# Ripple Detector " << String (getNodeId()) << ", stream " << stream->getName() << ", " << stamp << "\n";
         header << "# method " << s->method()->getName() << ", onset " << s->params.onsetSds << " SD, offset " << s->params.offsetSds
                << " SD, time thresh " << s->params.minDurationMs << " ms, smoothing " << s->params.smoothingMs
-               << " ms, refractory " << s->params.refractoryMs << " ms, detection rate " << s->detectionRate << " Hz\n";
+               << " ms, Hilbert window " << s->params.hilbertMs << " ms (0 = all-pass), refractory " << s->params.refractoryMs << " ms, detection rate " << s->detectionRate << " Hz\n";
         header << "# filter " << getFilterDescription (stream->getStreamId()) << "\n";
         header << "# noise channel " << (s->noiseInputChannel >= 0 ? String (s->noiseInputChannel) : String ("none"))
                << " (global index), use " << stream->getParameter ("noise_mode")->getValueAsString() << ", threshold " << s->noiseSds << " SD\n";

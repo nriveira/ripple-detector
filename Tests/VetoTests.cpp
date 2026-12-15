@@ -137,6 +137,65 @@ void testHilbertPower()
         }
     }
 
+    // FIR transformers (Hilbert Win.): from 10 ms on, the power is flat across 150-250 Hz; shorter windows ripple (at 6 ms the
+    // power swings between 0.63 and 1 of its value at 150 Hz, 0.85 at 200 Hz), which the help text says. Delay: half the length.
+    for (double ms : { 10.0, 12.0 })
+    {
+        for (float fs : { 30000.0f, 2500.0f })
+        {
+            for (double hz : { 150.0, 200.0, 250.0 })
+            {
+                FirHilbert h;
+                h.configure (ms, fs);
+                double mn = 1e9, mx = 0.0;
+                const int n = (int) fs;
+                for (int i = 0; i < n; i++)
+                {
+                    double in, q;
+                    h.process (50.0 * std::sin (2.0 * PI * hz * i / fs), in, q);
+                    if (i > n / 2)
+                    {
+                        mn = std::min (mn, in * in + q * q);
+                        mx = std::max (mx, in * in + q * q);
+                    }
+                }
+                const double tol = ms >= 12.0 ? 0.02 : 0.05;
+                check (mn > 2500.0 * (1.0 - tol) && mx < 2500.0 * (1.0 + tol),
+                       fmt ("FIR %.0f ms: power flat at %.0f Hz", ms, hz) + fmt (" (fs %.0f, min/max %.3f)", fs, mn / 2500.0) + fmt ("/%.3f", mx / 2500.0));
+                check (std::abs (h.getDelaySamples() - ms / 2000.0 * fs) <= 1.0, "FIR delay is half its length");
+            }
+        }
+    }
+
+    // The method switches transformer with hilbertMs
+    {
+        HilbertMethod iir, fir;
+        DetectionParams p;
+        p.sampleRate = 30000.0f;
+        p.smoothingMs = 0.0;
+        iir.setParams (p);
+        iir.reset();
+        p.hilbertMs = 12.0;
+        fir.setParams (p);
+        fir.reset();
+        std::vector<float> x (30000), fi (30000), ff (30000);
+        for (int i = 0; i < 30000; i++)
+            x[(size_t) i] = (float) (10.0 * std::sin (2.0 * PI * 200.0 * i / 30000.0));
+        iir.calibrate (x.data(), 30000, fi.data());
+        fir.calibrate (x.data(), 30000, ff.data());
+        // The first non-zero power comes at once from the IIR, half a window (180 samples) later from the FIR
+        int firstIir = -1, firstFir = -1;
+        for (int i = 0; i < 30000; i++)
+        {
+            if (firstIir < 0 && fi[(size_t) i] > 50.0f)
+                firstIir = i;
+            if (firstFir < 0 && ff[(size_t) i] > 50.0f)
+                firstFir = i;
+        }
+        check (near (ff[20000], 100.0, 2.0) && near (fi[20000], 100.0, 2.0), "both transformers give the power");
+        check (firstFir - firstIir > 120, fmt ("the 12 ms FIR responds later (%.0f vs %.0f samples)", firstFir, firstIir));
+    }
+
     // A 200 Hz burst in noise: detected, and within a few ms of where its power crosses threshold
     const float fs = 30000.0f;
     std::mt19937 rng (3);

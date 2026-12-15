@@ -26,6 +26,7 @@ struct DetectionParams
     int refractoryMs { 140 }; // "refr_time": no new events for this long after an event
     int rmsSamples { 128 }; // "rms_samples": window length for RMS-based methods
     double smoothingMs { 5.0 }; // "smooth_ms": moving-average window for per-sample feature methods
+    double hilbertMs { 0.0 }; // "hilbert_ms": Hilbert transformer length; 0 = the all-pass IIR, > 0 = an FIR of this length
 
     bool adaptiveBaseline { false }; // "baseline": keep updating the baseline after calibration
     double adaptTauSeconds { 60.0 }; // "adapt_tau": time constant of the adaptive baseline
