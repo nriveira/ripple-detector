@@ -375,6 +375,10 @@ private:
     /** Fills "mov_source" with the other streams' names */
     void setMovementSourceChoices (const DataStream* stream);
 
+    /** After the user picks another Mov. Source with no Mov. Axes yet: chooses its accelerometer x/y/z group
+        (e.g. ACC_X/Y/Z) and, if Mov. Detect is OFF, sets it to ACC m/s2 */
+    void autoSelectAccAxes (uint16 streamId);
+
     /** Sets movementChannels from Mov. Input (this stream) or Mov. Axes (another stream), and the movement view */
     void updateMovementChannels (uint16 streamId);
 
