@@ -395,6 +395,58 @@ void testDecisionLog()
     check (DecisionLog::vetoName (DecisionLog::NOISE | DecisionLog::MOVEMENT) == "noise+movement", "both vetoes named");
     std::remove (path.c_str());
 }
+
+void testImmobileCalibration()
+{
+    std::printf ("calibration on immobility: stretches left out of the baseline add up\n");
+
+    // Quiet (immobile) stretches at 10 uV RMS, moving ones at 100 uV, alternating about every second
+    const float fs = 30000.0f;
+    std::mt19937 rng (11);
+    std::normal_distribution<double> noise (0.0, 1.0);
+    const int block = 1024;
+
+    for (const char* name : { "Envelope", "Hilbert" })
+    {
+        auto make = [&]() -> std::unique_ptr<DetectionMethod>
+        {
+            if (std::string (name) == "Hilbert")
+                return std::make_unique<HilbertMethod>();
+            return std::make_unique<EnvelopeMethod>();
+        };
+        auto gated = make(), quietOnly = make(), all = make();
+        DetectionParams p;
+        p.sampleRate = fs;
+        for (auto* m : { gated.get(), quietOnly.get(), all.get() })
+        {
+            m->setParams (p);
+            m->reset();
+        }
+
+        std::vector<float> x (block);
+        for (int b = 0; b < 1200; b++)
+        {
+            const bool moving = (b / 30) % 2 == 1; // about 1 s stretches
+            for (auto& v : x)
+                v = (float) ((moving ? 100.0 : 10.0) * noise (rng));
+            // As the plugin does: leave out about 100 ms after each moving stretch (the filters' tail)
+            const bool guard = b >= 30 && (b / 30) % 2 == 0 && b % 30 < 3;
+            gated->setCalibrationIncludes (! moving && ! guard);
+            gated->calibrate (x.data(), block, nullptr);
+            all->calibrate (x.data(), block, nullptr);
+            if (! moving && ! guard)
+                quietOnly->calibrate (x.data(), block, nullptr);
+        }
+        for (auto* m : { gated.get(), quietOnly.get(), all.get() })
+            m->finishCalibration();
+
+        // The gated baseline is the quiet one (quietOnly sees only the quiet blocks, from a fresh filter state), not the mixture
+        const double ratio = gated->getBaselineMean() / quietOnly->getBaselineMean();
+        std::printf ("  %-8s baseline mean: gated %.4g, quiet only %.4g, all samples %.4g\n", name, gated->getBaselineMean(), quietOnly->getBaselineMean(), all->getBaselineMean());
+        check (ratio > 0.9 && ratio < 1.1, std::string (name) + ": the gated baseline matches the immobile one");
+        check (all->getBaselineMean() > 3.0 * gated->getBaselineMean(), std::string (name) + ": and is far below the all-samples one");
+    }
+}
 } // namespace
 
 int main()
@@ -404,6 +456,7 @@ int main()
     testNoiseThreshold();
     testAccelerometerVeto();
     testDecisionLog();
+    testImmobileCalibration();
 
     std::printf ("\n%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

@@ -214,6 +214,7 @@ RippleDetectorCanvas::RippleDetectorCanvas (RippleDetector* processor_) : Visual
     addParameterRow ("filt_hi", false);
     addParameterRow ("filt_order", false);
     addParameterRow ("notch_hz", false);
+    addParameterRow ("calib_on", true);
     addParameterRow ("noise_mode", true);
     addParameterRow ("noise_std", false);
 
@@ -374,6 +375,10 @@ void RippleDetectorCanvas::updateCalibrationInfo()
         const int percent = (int) std::round (100.0f * std::max (0.0f, processor->getCalibrationProgress (streamId)));
         text = "Calibrating " + processor->getMethodName (streamId) + " (" + String (percent)
                + "% of 20 s).\nNo ripples are reported until this finishes.";
+        if (processor->isCalibrationGated (streamId))
+            text += "\nImmobile only: " + String (processor->getCalibrationUsedSeconds (streamId), 1) + " s used of "
+                    + String (processor->getCalibrationElapsedSeconds (streamId), 1) + " s"
+                    + (processor->getAccScore (streamId) >= processor->getAccThreshold (streamId) ? " (moving: waiting)" : "");
     }
     else if (const DetectionParams* params = processor->getStreamParams (streamId))
     {

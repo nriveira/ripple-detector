@@ -62,6 +62,8 @@ public:
 
     void finishCalibration() { method->finishCalibration(); }
 
+    void setCalibrationIncludes (bool include) { method->setCalibrationIncludes (include); }
+
     /** Runs detection on the noise channel's block; call before vetoes() for that block */
     void process (const float* noise, int numSamples, float* featureOut = nullptr)
     {

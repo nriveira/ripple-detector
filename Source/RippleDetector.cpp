@@ -4,6 +4,7 @@
 #define CALIBRATION_DURATION_SECONDS 20
 #define VIEWER_FIFO_SECONDS 4.0f
 #define LATENCY_TIMEOUT_SECONDS 0.5 // an onset's stimulus must arrive within this long
+#define CALIBRATION_GUARD_SECONDS 0.1 // Calibrate On Immobility: left out after each moving block
 #define DECISION_LOG_CAPACITY 200000 // candidate onsets logged per stream and run (about 5 MB)
 #define MAX_NOISE_CHOICES 1024 // channels a saved noise-channel choice can refer to (see registerParameters)
 
@@ -444,6 +445,19 @@ stays high for this long rounded to whole blocks, and for at least one block.",
         { "OFF", "ACC", "EMG", "ACC m/s2" },
         0);
 
+    addCategoricalParameter (
+        Parameter::STREAM_SCOPE,
+        "calib_on",
+        "Calibrate On",
+        "Which samples the baseline is estimated from. Fixed interval (default): the first 20 s after calibration starts, \
+moving and immobile alike (the original behaviour). Immobility (the adaptive setting): with Mov. Detect ACC m/s2, only \
+processing blocks in which the accelerometer veto is not blocking (the mean dynamic acceleration over Acc. Window is below \
+Acc. Thresh.) are added, and the immobile stretches are added up until they total 20 s, however long that takes; while the \
+animal moves the calibration waits. With Baseline Adaptive, the baseline then also keeps adapting on immobile stretches only. \
+With any other Mov. Detect mode the calibration uses the fixed interval.",
+        { "Fixed interval", "Immobility" },
+        0);
+
     addFloatParameter (
         Parameter::STREAM_SCOPE,
         "acc_thresh",
@@ -656,6 +670,7 @@ void RippleDetector::updateSettings()
         parameterValueChanged (stream->getParameter ("acc_thresh"));
         parameterValueChanged (stream->getParameter ("acc_window"));
         parameterValueChanged (stream->getParameter ("acc_scale"));
+        parameterValueChanged (stream->getParameter ("calib_on"));
         for (auto* name : { "filter", "filt_lo", "filt_hi", "filt_order", "notch_hz" })
             parameterValueChanged (stream->getParameter (name));
 
@@ -1007,6 +1022,27 @@ uint32_t RippleDetector::getFiredOnsets (uint16 streamId)
     if (streamId == 0 || getDataStream (streamId) == nullptr)
         return 0;
     return settings[streamId]->firedOnsets.load();
+}
+
+bool RippleDetector::isCalibrationGated (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return false;
+    return settings[streamId]->calibGated();
+}
+
+float RippleDetector::getCalibrationUsedSeconds (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return 0.0f;
+    return settings[streamId]->calibUsedSeconds.load();
+}
+
+float RippleDetector::getCalibrationElapsedSeconds (uint16 streamId)
+{
+    if (streamId == 0 || getDataStream (streamId) == nullptr)
+        return 0.0f;
+    return settings[streamId]->calibElapsedSeconds.load();
 }
 
 bool RippleDetector::isAccAbsolute (uint16 streamId)
@@ -1495,6 +1531,16 @@ void RippleDetector::parameterValueChanged (Parameter* param)
         s->accSettings.windowMs = (float) param->getValue();
         s->accDirty = true;
     }
+    else if (paramName.equalsIgnoreCase ("calib_on"))
+    {
+        const bool immobile = ((CategoricalParameter*) param)->getSelectedIndex() == 1;
+        if (immobile != s->calibImmobile)
+        {
+            s->calibImmobile = immobile;
+            if (! updatingSettings && s->accAbsolute)
+                s->calibrate = true; // the baseline came from other samples
+        }
+    }
     else if (paramName.equalsIgnoreCase ("acc_scale"))
     {
         s->accSettings.scale = (float) param->getValue();
@@ -1900,6 +1946,9 @@ void RippleDetector::process (AudioBuffer<float>& buffer)
             s->isCalibrating = true;
             s->calibrate = false;
             s->pointsProcessed = 0;
+            s->calibElapsed = 0;
+            s->calibUsedSeconds = 0.0f;
+            s->calibElapsedSeconds = 0.0f;
             s->calibrationProgress = 0.0f;
 
             s->method()->reset();
@@ -1913,8 +1962,22 @@ void RippleDetector::process (AudioBuffer<float>& buffer)
         }
 
         // Movement gating is evaluated first so that it applies to this block's ripple events
+        s->movedInBlock = ! s->pluginEnabled;
         if (s->movSwitchEnabled && movLock.isLocked())
             processMovement (streamId, buffer, numSamplesInBlock, firstSampleInBlock);
+
+        // Calibrate On Immobility: only blocks in which the accelerometer veto never blocked add to the baseline,
+        // in calibration and, with Baseline Adaptive, afterwards (the methods still run on the others, so filters
+        // and smoothing stay continuous)
+        // A short guard after movement leaves out the filters' and the smoothing's tail of the moving stretch
+        // (the Hilbert power squares it, so even a few ms of it would raise the baseline)
+        if (s->movedInBlock)
+            s->calibGuardSamples = (int64) (CALIBRATION_GUARD_SECONDS * s->detectionRate);
+        const bool calibInclude = ! s->calibGated() || (! s->movedInBlock && s->calibGuardSamples <= 0);
+        if (! s->movedInBlock)
+            s->calibGuardSamples -= detectSamples;
+        s->method()->setCalibrationIncludes (calibInclude);
+        s->noiseVeto()->setCalibrationIncludes (calibInclude);
 
         // The noise channel belongs to the same stream as the ripple channel
         const float* noiseInput = s->noiseInputChannel >= 0 ? buffer.getReadPointer (s->noiseInputChannel, 0) : nullptr;
@@ -1955,7 +2018,12 @@ void RippleDetector::process (AudioBuffer<float>& buffer)
 
         if (s->isCalibrating)
         {
-            s->pointsProcessed += detectSamples;
+            // The calibration counts the samples it used, so with Calibrate On Immobility the immobile stretches add up
+            if (calibInclude)
+                s->pointsProcessed += detectSamples;
+            s->calibElapsed += detectSamples;
+            s->calibUsedSeconds = (float) s->pointsProcessed / std::max (1.0f, s->detectionRate);
+            s->calibElapsedSeconds = (float) s->calibElapsed / std::max (1.0f, s->detectionRate);
             s->calibrationProgress = std::min (1.0f, (float) s->pointsProcessed / (float) std::max (1, s->calibrationPoints));
 
             if (s->pointsProcessed >= s->calibrationPoints)
@@ -2434,6 +2502,8 @@ void RippleDetector::processAccelerometerVeto (uint16 streamId, AudioBuffer<floa
         s->accVeto.process (at.data(), numAxes, 1);
 
         const bool moving = s->accVeto.isMoving();
+        if (moving)
+            s->movedInBlock = true;
         const int offset = jlimit (0, std::max (0, numSamples - 1), (int) std::lround ((i + 1) * toThisStream) - 1);
 
         if (moving && s->pluginEnabled)
@@ -2483,6 +2553,7 @@ void RippleDetector::writeDecisionLogs()
         header << "# filter " << getFilterDescription (stream->getStreamId()) << "\n";
         header << "# noise channel " << (s->noiseInputChannel >= 0 ? String (s->noiseInputChannel) : String ("none"))
                << " (global index), use " << stream->getParameter ("noise_mode")->getValueAsString() << ", threshold " << s->noiseSds << " SD\n";
+        header << "# calibration " << (s->calibGated() ? "on immobility" : "on all samples") << "\n";
         header << "# movement " << s->movSwitch;
         if (s->accAbsolute)
             header << ", threshold " << s->accSettings.threshold << " m/s2 over " << s->accSettings.windowMs
@@ -2528,6 +2599,9 @@ void RippleDetector::logCalibration (uint16 streamId)
 
     if (s->params.adaptiveBaseline)
         LOGC ("Ripple channel -> adaptive baseline, tau = ", s->params.adaptTauSeconds, " s");
+
+    if (s->calibGated())
+        LOGC ("Calibration -> ", s->calibUsedSeconds.load(), " s of immobility over ", s->calibElapsedSeconds.load(), " s");
 
     if (s->rippleFilter.isActive())
         LOGC ("Ripple channel -> in-plugin filter: ", getFilterDescription (streamId));

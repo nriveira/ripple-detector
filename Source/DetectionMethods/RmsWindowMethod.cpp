@@ -29,7 +29,8 @@ void RmsWindowMethod::calibrate (const float* data, int numSamples, float* featu
     {
         const int end = std::min (start + window, numSamples);
         const double rms = windowRms (data, start, end);
-        baseline.accumulate (rms);
+        if (calibrationIncludes)
+            baseline.accumulate (rms);
 
         if (featureOut != nullptr)
             std::fill (featureOut + start, featureOut + end, (float) rms);
@@ -72,7 +73,7 @@ void RmsWindowMethod::process (const float* data, int numSamples, std::vector<De
             samplesAboveThreshold = 0;
             durationReached = false;
 
-            if (alpha > 0.0)
+            if (alpha > 0.0 && calibrationIncludes)
                 baseline.adapt (rms, alpha);
         }
 

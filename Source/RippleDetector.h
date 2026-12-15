@@ -183,6 +183,15 @@ public:
     AccelerometerVeto::Settings accSettings; // "acc_thresh", "acc_window", "acc_scale" (message thread)
     std::atomic<bool> accDirty { true };
     std::atomic<float> accScore { 0.0f }; // the last score, m/s^2 (for the log and the viewer)
+    bool movedInBlock { false }; // the veto was blocking at some point of the current block (audio thread)
+    int64 calibGuardSamples { 0 }; // samples still left out after the last moving block (Calibrate On Immobility)
+
+    // --- Calibration on immobility ---
+    bool calibImmobile { false }; // "calib_on": Immobility (only applies with Mov. Detect ACC m/s2); default Fixed interval
+    bool calibGated() const { return calibImmobile && accAbsolute && movSwitchEnabled; }
+    int64 calibElapsed { 0 }; // detection-stream samples since the calibration started, used or not
+    std::atomic<float> calibUsedSeconds { 0.0f }; // immobile time added to the baseline so far
+    std::atomic<float> calibElapsedSeconds { 0.0f }; // time since the calibration started
 
     // TTL event channel
     EventChannel* eventChannel { nullptr };
@@ -223,6 +232,11 @@ public:
 
     /** True while the stream is estimating its baseline */
     bool isCalibrating (uint16 streamId);
+
+    /** True if the stream calibrates on immobile stretches only; the immobile and the elapsed time so far (s) */
+    bool isCalibrationGated (uint16 streamId);
+    float getCalibrationUsedSeconds (uint16 streamId);
+    float getCalibrationElapsedSeconds (uint16 streamId);
 
     /** Baseline statistics of a stream (0 if unknown or still calibrating) */
     double getBaselineMean (uint16 streamId);
