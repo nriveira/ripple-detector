@@ -119,12 +119,17 @@ private:
 } // namespace
 
 // Class constructor
+//
+// The editor keeps the settings used in every session: the channels and TTL lines, the
+// method and its threshold, the laser switch and the movement channels. Every other
+// hyperparameter (timing, baseline, filter, noise veto, movement thresholds, stimulus
+// and laser link) is in the Tuning panel of the viewer tab, opened with TUNING.
 RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
-    : VisualizerEditor (parentNode, "Ripple Detector", 888)
+    : VisualizerEditor (parentNode, "Ripple Detector", 450)
 {
     rippleDetector = (RippleDetector*) parentNode;
 
-    /* Column 1: channels and calibration */
+    /* Column 1: ripple channel, its output and calibration */
     int col1 = 10;
 
     addComboBoxParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "ripple_input", col1, 22);
@@ -151,50 +156,40 @@ RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
     featureToggle->setBounds (col1 - 2, 109, 86, 16);
     addAndMakeVisible (featureToggle.get());
 
-    /* Noise channel: onsets that also cross threshold here are vetoed */
-    int colNoise = 98;
+    /* Column 2: noise channel and the other TTL lines */
+    int col2 = 98;
 
-    addComboBoxParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "noise_channel", colNoise, 22);
+    // Onsets that also cross threshold here are vetoed (its settings are in the Tuning panel)
+    addComboBoxParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "noise_channel", col2, 22);
     ParameterEditor* noiseInput = getParameterEditor ("noise_channel");
     noiseInput->setLayout (ParameterEditor::Layout::nameOnTop);
     noiseInput->setSize (80, 34);
 
-    // Hardware trigger of the stimulus controller, for the measured latency
-    addTtlLineParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "stim_in", colNoise, 57);
-    ParameterEditor* stimIn = getParameterEditor ("stim_in");
-    stimIn->setLayout (ParameterEditor::Layout::nameOnTop);
-    stimIn->setSize (80, 34);
+    // The trigger as a TTL line, for a stimulus downstream such as Arduino Output
+    addTtlLineParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "stim_out", col2, 57);
+    ParameterEditor* stimOut = getParameterEditor ("stim_out");
+    stimOut->setLayout (ParameterEditor::Layout::nameOnTop);
+    stimOut->setSize (80, 34);
 
-    /* Column 2: detection settings */
-    int col2 = 186;
+    // Shown while movement detection is on
+    addTtlLineParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "Mov_Out", col2, 92);
+    ParameterEditor* movOut = getParameterEditor ("Mov_Out");
+    movOut->setLayout (ParameterEditor::Layout::nameOnTop);
+    movOut->setSize (80, 34);
 
-    addRow ("ripple_std", col2, ROW_Y[0]);
-    addRow ("time_thresh", col2, ROW_Y[1]);
-    addRow ("refr_time", col2, ROW_Y[2]);
-    addRow ("rms_samples", col2, ROW_Y[3]);
+    /* Column 3: method, threshold, laser, and the way to the Tuning panel */
+    int col3 = 186;
 
-    // Pulse test mode: its settings take the place of the ripple settings (updateMethodView)
-    addRow ("pulse_sds", col2, ROW_Y[0]);
-    addRow ("pulse_thresh", col2, ROW_Y[1]);
-    addRow ("pulse_width", col2, ROW_Y[2]);
-    addRow ("pulse_lockout", col2, ROW_Y[3]);
-
-    addComboBoxParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "detect_method", col2, ROW_Y[4]);
+    addComboBoxParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "detect_method", col3, ROW_Y[0]);
     ParameterEditor* detectMode = getParameterEditor ("detect_method");
     detectMode->setLayout (ParameterEditor::Layout::nameOnLeft);
     detectMode->setSize (TEXT_WIDTH, ROW_HEIGHT);
 
-    /* Column 3: baseline mode */
-    int col3 = 343;
+    // The onset threshold, or in Pulse (test) mode its own threshold (updateMethodView shows one)
+    addRow ("ripple_std", col3, ROW_Y[1]);
+    addRow ("pulse_sds", col3, ROW_Y[1]);
 
-    addComboBoxParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "baseline", col3, ROW_Y[0]);
-    ParameterEditor* baseline = getParameterEditor ("baseline");
-    baseline->setLayout (ParameterEditor::Layout::nameOnLeft);
-    baseline->setSize (TEXT_WIDTH, ROW_HEIGHT);
-
-    addRow ("adapt_tau", col3, ROW_Y[1]);
-
-    // Closed-loop laser trigger (applies to every stream)
+    // Closed-loop laser trigger (applies to every stream); host and port are in the Tuning panel
     addToggleParameterEditor (Parameter::PROCESSOR_SCOPE, "laser_trigger", col3, ROW_Y[2]);
     ParameterEditor* laserTrigger = getParameterEditor ("laser_trigger");
     laserTrigger->setLayout (ParameterEditor::Layout::nameOnLeft);
@@ -211,58 +206,16 @@ RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
     laserTestButton->setBounds (col3 + TEXT_WIDTH - 56, ROW_Y[2], 56, ROW_HEIGHT);
     addAndMakeVisible (laserTestButton.get());
 
-    addTextBoxParameterEditor (Parameter::PROCESSOR_SCOPE, "laser_host", col3, ROW_Y[3]);
-    ParameterEditor* laserHost = getParameterEditor ("laser_host");
-    laserHost->setLayout (ParameterEditor::Layout::nameOnLeft);
-    laserHost->setSize (TEXT_WIDTH, ROW_HEIGHT);
+    tuningButton = std::make_unique<UtilityButton> ("TUNING");
+    tuningButton->addListener (this);
+    tuningButton->setRadius (3.0f);
+    tuningButton->setTooltip ("Opens the viewer with the Tuning panel: timing, baseline, filter, noise veto, movement "
+                              "thresholds, stimulus and laser link settings, next to the live detection feature.");
+    tuningButton->setBounds (col3, ROW_Y[4] - 2, TEXT_WIDTH, ROW_HEIGHT + 2);
+    addAndMakeVisible (tuningButton.get());
 
-    // Transport, then the port for it (updateMethodView shows one of the two)
-    addComboBoxParameterEditor (Parameter::PROCESSOR_SCOPE, "laser_transport", col3, ROW_Y[4]);
-    ParameterEditor* laserVia = getParameterEditor ("laser_transport");
-    laserVia->setLayout (ParameterEditor::Layout::nameHidden);
-    laserVia->setSize (58, ROW_HEIGHT);
-
-    for (auto* name : { "laser_udp_port", "laser_port" })
-    {
-        addTextBoxParameterEditor (Parameter::PROCESSOR_SCOPE, name, col3 + 62, ROW_Y[4]);
-        ParameterEditor* ed = getParameterEditor (name);
-        ed->setLayout (ParameterEditor::Layout::nameOnLeft);
-        ed->setSize (TEXT_WIDTH - 62, ROW_HEIGHT);
-    }
-
-    /* Envelope / TKEO settings (updateMethodView shows them for those methods) */
-    const int colMethod = 500;
-
-    for (auto [name, y] : { std::pair<const char*, int> { "smooth_ms", 22 }, { "ripple_std_off", 57 }, { "max_dur", 92 } })
-    {
-        addTextBoxParameterEditor (Parameter::STREAM_SCOPE, name, colMethod, y);
-        ParameterEditor* ed = getParameterEditor (name);
-        ed->setLayout (ParameterEditor::Layout::nameOnTop);
-        ed->setSize (90, 34);
-    }
-
-    // One stimulus per event (applies to every stream)
-    const int colStim = 595;
-    addTextBoxParameterEditor (Parameter::PROCESSOR_SCOPE, "stim_lockout", colStim, 22);
-    ParameterEditor* stimLockout = getParameterEditor ("stim_lockout");
-    stimLockout->setLayout (ParameterEditor::Layout::nameOnTop);
-    stimLockout->setSize (90, 34);
-
-    // The trigger as a TTL line, for a stimulus downstream such as Arduino Output
-    addTtlLineParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "stim_out", colStim, 57);
-    ParameterEditor* stimOut = getParameterEditor ("stim_out");
-    stimOut->setLayout (ParameterEditor::Layout::nameOnTop);
-    stimOut->setSize (90, 34);
-
-    addTextBoxParameterEditor (Parameter::PROCESSOR_SCOPE, "stim_width", colStim, 92);
-    ParameterEditor* stimWidth = getParameterEditor ("stim_width");
-    stimWidth->setLayout (ParameterEditor::Layout::nameOnTop);
-    stimWidth->setSize (90, 34);
-
-    /* Columns 4 and 5: EMG / ACC movement detection, anchored to the right edge.
-       Mode, input and output sit in the rightmost column so the block stays flush
-       right when movement detection is off and only mode and input are shown. */
-    int col4 = 790;
+    /* Column 4: movement detection and its channels */
+    int col4 = 343;
 
     addComboBoxParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "mov_detect", col4, 22);
     ParameterEditor* movDetect = getParameterEditor ("mov_detect");
@@ -295,38 +248,6 @@ RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
                                "whether or not Mov. Detect is on.");
     movAxesButton->setBounds (col4, 108, 90, 18);
     addChildComponent (movAxesButton.get());
-
-    // The movement output TTL sits with the other TTL lines
-    addTtlLineParameterEditor (Parameter::ParameterScope::STREAM_SCOPE, "Mov_Out", colNoise, 92);
-    ParameterEditor* movOut = getParameterEditor ("Mov_Out");
-    movOut->setLayout (ParameterEditor::Layout::nameOnTop);
-    movOut->setSize (80, 34);
-
-    int col5 = 695;
-
-    addTextBoxParameterEditor (Parameter::STREAM_SCOPE, "mov_std", col5, 22);
-    ParameterEditor* movStd = getParameterEditor ("mov_std");
-    movStd->setLayout (ParameterEditor::Layout::nameOnTop);
-    movStd->setSize (90, 34);
-
-    addTextBoxParameterEditor (Parameter::STREAM_SCOPE, "min_time_st", col5, 57);
-    ParameterEditor* minTimeSt = getParameterEditor ("min_time_st");
-    minTimeSt->setLayout (ParameterEditor::Layout::nameOnTop);
-    minTimeSt->setSize (90, 34);
-
-    addTextBoxParameterEditor (Parameter::STREAM_SCOPE, "min_time_mov", col5, 92);
-    ParameterEditor* minTimeMov = getParameterEditor ("min_time_mov");
-    minTimeMov->setLayout (ParameterEditor::Layout::nameOnTop);
-    minTimeMov->setSize (90, 34);
-
-    // ACC m/s2 takes the place of the SD threshold and the minimum times (updateMethodView)
-    for (auto [name, y] : { std::pair<const char*, int> { "acc_thresh", 22 }, { "acc_window", 57 }, { "acc_scale", 92 } })
-    {
-        addTextBoxParameterEditor (Parameter::STREAM_SCOPE, name, col5, y);
-        ParameterEditor* ed = getParameterEditor (name);
-        ed->setLayout (ParameterEditor::Layout::nameOnTop);
-        ed->setSize (90, 34);
-    }
 
     updateMethodView();
 }
@@ -409,12 +330,25 @@ void RippleDetectorEditor::buttonClicked (Button* button)
     {
         startLaserTest();
     }
+    else if (button == tuningButton.get())
+    {
+        openTuningPanel();
+    }
     else if (button == featureToggle.get())
     {
         if (auto* stream = rippleDetector->getDataStream (getCurrentStream()))
             if (auto* p = stream->getParameter ("feature_out"))
                 p->setNextValue (featureToggle->getToggleState());
     }
+}
+
+void RippleDetectorEditor::openTuningPanel()
+{
+    // Already open: bring it to the front; otherwise open it in a tab, as the tab button does
+    if (isOpenInTab || (windowSelector != nullptr && windowSelector->getToggleState()))
+        editorWasClicked();
+    else if (tabSelector != nullptr)
+        tabSelector->triggerClick();
 }
 
 void RippleDetectorEditor::startLaserTest()
@@ -522,60 +456,25 @@ void RippleDetectorEditor::selectedStreamHasChanged()
 
 void RippleDetectorEditor::updateMethodView()
 {
-    // The pulse test mode replaces the ripple settings with its own; the noise channel is bypassed
+    // The pulse test mode has its own threshold; the noise channel is bypassed
     const bool pulse = rippleDetector->getTestMode (getCurrentStream()) == RippleDetector::TEST_PULSE;
 
-    for (auto* name : { "ripple_std", "time_thresh", "refr_time", "rms_samples", "baseline", "noise_channel" })
+    for (auto* name : { "ripple_std", "noise_channel" })
         if (auto* ed = getParameterEditor (name))
             ed->setVisible (! pulse);
 
-    for (auto* name : { "pulse_sds", "pulse_thresh", "pulse_width", "pulse_lockout" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (pulse);
+    if (auto* ed = getParameterEditor ("pulse_sds"))
+        ed->setVisible (pulse);
 
-    // Envelope and TKEO have an offset threshold, smoothing and a maximum duration
-    const bool hysteresis = ! pulse && ! rippleDetector->getMethodName (getCurrentStream()).equalsIgnoreCase ("RMS");
-    for (auto* name : { "smooth_ms", "ripple_std_off", "max_dur" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (hysteresis);
-
-    // Adaptive baseline time constant
-    bool adaptive = false;
-    if (auto* stream = rippleDetector->getDataStream (getCurrentStream()))
-        if (auto* p = stream->getParameter ("baseline"))
-            adaptive = p->getValueAsString().equalsIgnoreCase ("Adaptive");
-
-    if (auto* ed = getParameterEditor ("adapt_tau"))
-        ed->setVisible (adaptive && ! pulse);
-
-    // Only the port of the chosen laser transport
-    const bool http = rippleDetector->getParameter ("laser_transport")->getValueAsString().equalsIgnoreCase ("HTTP");
-    if (auto* ed = getParameterEditor ("laser_udp_port"))
-        ed->setVisible (! http);
-    if (auto* ed = getParameterEditor ("laser_port"))
-        ed->setVisible (http);
-
-    // Movement settings only matter while movement detection is on. Mov. Input
+    // The movement output only matters while movement detection is on. Mov. Input
     // stays visible: channels must be chosen before ACC / EMG can be selected.
     bool movement = false;
-    bool accAbsolute = false;
     if (auto* stream = rippleDetector->getDataStream (getCurrentStream()))
         if (auto* p = stream->getParameter ("mov_detect"))
-        {
             movement = ! p->getValueAsString().equalsIgnoreCase ("OFF");
-            accAbsolute = p->getValueAsString().equalsIgnoreCase ("ACC m/s2");
-        }
 
     if (auto* ed = getParameterEditor ("Mov_Out"))
         ed->setVisible (movement);
-
-    for (auto* name : { "mov_std", "min_time_st", "min_time_mov" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (movement && ! accAbsolute);
-
-    for (auto* name : { "acc_thresh", "acc_window", "acc_scale" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (accAbsolute);
 
     // The channel drop-downs' entries are the stream's channel names, set in the processor's updateSettings()
     for (auto* name : { "ripple_input", "noise_channel", "mov_source" })

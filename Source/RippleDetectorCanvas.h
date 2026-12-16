@@ -19,8 +19,12 @@
     When movement channels are chosen (e.g. the headstage IMU's axes), they are drawn in a
     movement panel, each in its own lane and scaled to its own range.
     With a noise channel selected, its feature is drawn against its own baseline and vetoed
-    onsets are marked. The detection parameters of the stream can be edited from the
-    panel on the right.
+    onsets are marked.
+
+    The Tuning panel on the right holds the detection hyperparameters that are not on the
+    editor (timing, baseline, filter, noise veto, movement thresholds, stimulus and laser
+    link), grouped by section and scrolling when the tab is short. Only the settings that
+    apply to the current method and modes are shown.
 */
 class RippleDetectorCanvas : public Visualizer,
                              public ComboBox::Listener,
@@ -55,7 +59,7 @@ private:
     static constexpr int NUM_FEATURES = FeatureFifo::NUM_FEATURES;
     static constexpr int HISTORY_SECONDS = 60; // data kept per stream
     static constexpr int BIN_MS = 1; // display resolution
-    static constexpr int PANEL_WIDTH = 230; // parameter panel on the right
+    static constexpr int PANEL_WIDTH = 250; // Tuning panel on the right
     static constexpr int TOOLBAR_HEIGHT = 36;
 
     /** Min / max of every feature over one display bin, plus the OR of the status flags */
@@ -122,7 +126,31 @@ private:
     /** Min / max of one feature and the OR of the flags over the bins behind pixel column px; false if none */
     static bool columnStats (const StreamDisplay* display, size_t numBins, int width, int px, int feature,
                              float& mn, float& mx, uint8_t& flags);
-    void addParameterRow (const String& name, bool comboBox);
+    /** Tuning panel: a section title, or a parameter editor of the stream (or of the processor) */
+    enum class RowKind
+    {
+        TextBox,
+        ComboBox,
+        TtlLine
+    };
+
+    struct TuningRow
+    {
+        Label* header { nullptr };
+        ParameterEditor* editor { nullptr };
+        String name;
+        bool streamScope { true };
+    };
+
+    void addSection (const String& title);
+    void addTuningRow (const String& name, RowKind kind, bool streamScope = true);
+
+    /** The Tuning panel's editor of a parameter, or nullptr */
+    ParameterEditor* getTuningEditor (const String& name) const;
+    void setTuningRowVisible (const String& name, bool visible);
+
+    /** Points the stream-scoped editors at the parameters of the stream selected in the editor */
+    void updateTuningEditors();
     void updateParameterVisibility();
 
     RippleDetector* processor;
@@ -137,6 +165,11 @@ private:
     std::unique_ptr<Label> rawRangeLabel;
     std::unique_ptr<ComboBox> rawRangeCombo;
     std::unique_ptr<Label> panelTitle;
+    Component panelContent;
+    Viewport panelViewport;
+    OwnedArray<Label> sectionLabels;
+    OwnedArray<ParameterEditor> tuningEditors;
+    std::vector<TuningRow> tuningRows;
     std::unique_ptr<UtilityButton> calibrateButton;
     std::unique_ptr<Label> statsLabel;
 

@@ -189,61 +189,153 @@ RippleDetectorCanvas::RippleDetectorCanvas (RippleDetector* processor_) : Visual
     rawRangeCombo->addListener (this);
     addAndMakeVisible (rawRangeCombo.get());
 
-    // Parameter panel: the same stream-scoped parameters as the editor
-    panelTitle = std::make_unique<Label> ("PanelTitle", "Detection settings");
-    panelTitle->setFont (FontOptions ("Inter", "Medium", 15.0f));
-    addAndMakeVisible (panelTitle.get());
+    // Tuning panel: the hyperparameters that are not on the editor (plus the method and its
+    // threshold, so that everything can be tuned here while watching the feature)
+    panelViewport.setViewedComponent (&panelContent, false);
+    panelViewport.setScrollBarsShown (true, false);
+    panelViewport.setScrollBarThickness (8);
+    addAndMakeVisible (panelViewport);
 
-    addParameterRow ("detect_method", true);
-    addParameterRow ("pulse_sds", false);
-    addParameterRow ("pulse_thresh", false);
-    addParameterRow ("pulse_width", false);
-    addParameterRow ("pulse_lockout", false);
-    addParameterRow ("ripple_std", false);
-    addParameterRow ("ripple_std_off", false);
-    addParameterRow ("time_thresh", false);
-    addParameterRow ("refr_time", false);
-    addParameterRow ("smooth_ms", false);
-    addParameterRow ("hilbert_ms", false);
-    addParameterRow ("max_dur", false);
-    addParameterRow ("rms_samples", false);
-    addParameterRow ("baseline", true);
-    addParameterRow ("adapt_tau", false);
-    addParameterRow ("filter", true);
-    addParameterRow ("filt_lo", false);
-    addParameterRow ("filt_hi", false);
-    addParameterRow ("filt_order", false);
-    addParameterRow ("notch_hz", false);
-    addParameterRow ("noise_mode", true);
-    addParameterRow ("noise_std", false);
+    panelTitle = std::make_unique<Label> ("PanelTitle", "Tuning");
+    panelTitle->setFont (FontOptions ("Inter", "Medium", 16.0f));
+    panelContent.addAndMakeVisible (panelTitle.get());
+
+    addSection ("Detection");
+    addTuningRow ("detect_method", RowKind::ComboBox);
+    addTuningRow ("pulse_sds", RowKind::TextBox);
+    addTuningRow ("pulse_thresh", RowKind::TextBox);
+    addTuningRow ("pulse_width", RowKind::TextBox);
+    addTuningRow ("pulse_lockout", RowKind::TextBox);
+    addTuningRow ("ripple_std", RowKind::TextBox);
+    addTuningRow ("ripple_std_off", RowKind::TextBox);
+    addTuningRow ("time_thresh", RowKind::TextBox);
+    addTuningRow ("refr_time", RowKind::TextBox);
+    addTuningRow ("smooth_ms", RowKind::TextBox);
+    addTuningRow ("hilbert_ms", RowKind::TextBox);
+    addTuningRow ("max_dur", RowKind::TextBox);
+    addTuningRow ("rms_samples", RowKind::TextBox);
+
+    addSection ("Baseline");
+    addTuningRow ("baseline", RowKind::ComboBox);
+    addTuningRow ("adapt_tau", RowKind::TextBox);
+
+    addSection ("Filter");
+    addTuningRow ("filter", RowKind::ComboBox);
+    addTuningRow ("filt_lo", RowKind::TextBox);
+    addTuningRow ("filt_hi", RowKind::TextBox);
+    addTuningRow ("filt_order", RowKind::TextBox);
+    addTuningRow ("notch_hz", RowKind::TextBox);
+
+    addSection ("Noise veto");
+    addTuningRow ("noise_mode", RowKind::ComboBox);
+    addTuningRow ("noise_std", RowKind::TextBox);
+
+    addSection ("Movement");
+    addTuningRow ("mov_std", RowKind::TextBox);
+    addTuningRow ("min_time_st", RowKind::TextBox);
+    addTuningRow ("min_time_mov", RowKind::TextBox);
+    addTuningRow ("acc_thresh", RowKind::TextBox);
+    addTuningRow ("acc_window", RowKind::TextBox);
+    addTuningRow ("acc_scale", RowKind::TextBox);
+
+    addSection ("Stimulus");
+    addTuningRow ("stim_lockout", RowKind::TextBox, false);
+    addTuningRow ("stim_width", RowKind::TextBox, false);
+    addTuningRow ("stim_in", RowKind::TtlLine);
+
+    addSection ("Laser link");
+    addTuningRow ("laser_host", RowKind::TextBox, false);
+    addTuningRow ("laser_transport", RowKind::ComboBox, false);
+    addTuningRow ("laser_udp_port", RowKind::TextBox, false);
+    addTuningRow ("laser_port", RowKind::TextBox, false);
 
     calibrateButton = std::make_unique<UtilityButton> ("CALIBRATE");
     calibrateButton->setRadius (3.0f);
     calibrateButton->setTooltip ("Re-estimate the baseline mean and SD of the detection method's feature over 20 s. No ripples are reported while calibrating.");
     calibrateButton->addListener (this);
-    addAndMakeVisible (calibrateButton.get());
+    panelContent.addAndMakeVisible (calibrateButton.get());
 
     statsLabel = std::make_unique<Label> ("Stats", "");
     statsLabel->setFont (FontOptions ("Inter", "Regular", 13.0f));
     statsLabel->setJustificationType (Justification::topLeft);
     statsLabel->setMinimumHorizontalScale (1.0f);
-    addAndMakeVisible (statsLabel.get());
+    panelContent.addAndMakeVisible (statsLabel.get());
 }
 
-void RippleDetectorCanvas::addParameterRow (const String& name, bool comboBox)
+void RippleDetectorCanvas::addSection (const String& title)
 {
-    Parameter* param = processor->getStreamParameter (name);
+    auto* label = sectionLabels.add (new Label ("Section", title.toUpperCase()));
+    label->setFont (FontOptions ("Inter", "Semi Bold", 12.0f));
+    label->setColour (Label::textColourId, Colours::grey);
+    panelContent.addAndMakeVisible (label);
+
+    TuningRow row;
+    row.header = label;
+    tuningRows.push_back (row);
+}
+
+void RippleDetectorCanvas::addTuningRow (const String& name, RowKind kind, bool streamScope)
+{
+    Parameter* param = streamScope ? processor->getStreamParameter (name) : processor->getParameter (name);
     if (param == nullptr)
         return;
 
+    const int rowWidth = PANEL_WIDTH - 40;
     ParameterEditor* editor;
-    if (comboBox)
-        editor = new ComboBoxParameterEditor (param, 20, PANEL_WIDTH - 30);
-    else
-        editor = new TextBoxParameterEditor (param, 20, PANEL_WIDTH - 30);
+    switch (kind)
+    {
+        case RowKind::ComboBox:
+            editor = new ComboBoxParameterEditor (param, 20, rowWidth);
+            break;
+        case RowKind::TtlLine:
+            editor = new TtlLineParameterEditor (param, nullptr, 20, rowWidth);
+            break;
+        default:
+            editor = new TextBoxParameterEditor (param, 20, rowWidth);
+            break;
+    }
 
-    editor->setLayout (ParameterEditor::Layout::nameOnLeft);
-    addParameterEditor (editor, 0, 0); // positioned in resized()
+    if (kind != RowKind::TtlLine)
+        editor->setLayout (ParameterEditor::Layout::nameOnLeft);
+    tuningEditors.add (editor);
+    panelContent.addAndMakeVisible (editor);
+
+    TuningRow row;
+    row.editor = editor;
+    row.name = name;
+    row.streamScope = streamScope;
+    tuningRows.push_back (row);
+}
+
+ParameterEditor* RippleDetectorCanvas::getTuningEditor (const String& name) const
+{
+    for (const auto& row : tuningRows)
+        if (row.editor != nullptr && row.name == name)
+            return row.editor;
+    return nullptr;
+}
+
+void RippleDetectorCanvas::setTuningRowVisible (const String& name, bool visible)
+{
+    if (auto* ed = getTuningEditor (name))
+        ed->setVisible (visible);
+}
+
+void RippleDetectorCanvas::updateTuningEditors()
+{
+    // Stream-scoped settings follow the stream selected in the editor; the processor's are shared
+    DataStream* stream = processor->getDataStream (currentStreamId());
+
+    for (auto& row : tuningRows)
+    {
+        if (row.editor == nullptr)
+            continue;
+
+        if (row.streamScope)
+            row.editor->setParameter (stream != nullptr && stream->hasParameter (row.name) ? stream->getParameter (row.name) : nullptr);
+
+        row.editor->updateView();
+    }
 }
 
 uint16 RippleDetectorCanvas::currentStreamId() const
@@ -282,6 +374,7 @@ void RippleDetectorCanvas::updateSettings()
     }
     displays = std::move (kept);
 
+    updateTuningEditors();
     updateParameterVisibility();
     updateCalibrationInfo();
     repaint();
@@ -418,56 +511,86 @@ void RippleDetectorCanvas::updateCalibrationInfo()
 
 void RippleDetectorCanvas::updateParameterVisibility()
 {
+    const uint16 streamId = currentStreamId();
+    DataStream* stream = processor->getDataStream (streamId);
+
     // Pulse test mode shows its own settings in place of the ripple settings
-    const bool pulse = processor->getTestMode (currentStreamId()) == RippleDetector::TEST_PULSE;
+    const bool pulse = processor->getTestMode (streamId) == RippleDetector::TEST_PULSE;
+    const String method = processor->getMethodName (streamId);
 
     for (auto* name : { "ripple_std", "time_thresh", "refr_time", "rms_samples", "baseline" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (! pulse);
+        setTuningRowVisible (name, ! pulse);
 
     for (auto* name : { "pulse_sds", "pulse_thresh", "pulse_width", "pulse_lockout" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (pulse);
+        setTuningRowVisible (name, pulse);
 
-    const bool hysteresis = ! pulse && ! processor->getMethodName (currentStreamId()).equalsIgnoreCase ("RMS");
+    // Envelope, TKEO and Hilbert have an offset threshold, smoothing and a maximum duration
+    const bool hysteresis = ! pulse && ! method.equalsIgnoreCase ("RMS");
     for (auto* name : { "ripple_std_off", "smooth_ms", "max_dur" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (hysteresis);
+        setTuningRowVisible (name, hysteresis);
 
-    if (auto* ed = getParameterEditor ("hilbert_ms"))
-        ed->setVisible (! pulse && processor->getMethodName (currentStreamId()).equalsIgnoreCase ("Hilbert"));
+    setTuningRowVisible ("hilbert_ms", ! pulse && method.equalsIgnoreCase ("Hilbert"));
 
     bool adaptive = false;
-    if (auto* stream = processor->getDataStream (currentStreamId()))
-        if (auto* p = stream->getParameter ("baseline"))
-            adaptive = p->getValueAsString().equalsIgnoreCase ("Adaptive");
-
-    if (auto* ed = getParameterEditor ("adapt_tau"))
-        ed->setVisible (adaptive && ! pulse);
-
-    // The in-plugin filter's settings while it is on (band edges and order only for Band+Notch)
     int filterMode = 0;
     bool hasNoise = false;
-    if (auto* stream = processor->getDataStream (currentStreamId()))
+    bool movement = false;
+    bool accAbsolute = false;
+    if (stream != nullptr)
     {
+        if (auto* p = stream->getParameter ("baseline"))
+            adaptive = p->getValueAsString().equalsIgnoreCase ("Adaptive");
         if (auto* p = stream->getParameter ("filter"))
             filterMode = ((CategoricalParameter*) p)->getSelectedIndex();
         if (auto* p = stream->getParameter ("noise_channel"))
             hasNoise = ((CategoricalParameter*) p)->getSelectedIndex() > 0;
+        if (auto* p = stream->getParameter ("mov_detect"))
+        {
+            movement = ! p->getValueAsString().equalsIgnoreCase ("OFF");
+            accAbsolute = p->getValueAsString().equalsIgnoreCase ("ACC m/s2");
+        }
     }
 
-    if (auto* ed = getParameterEditor ("filter"))
-        ed->setVisible (! pulse);
+    setTuningRowVisible ("adapt_tau", adaptive && ! pulse);
+
+    // The in-plugin filter's settings while it is on (band edges and order only for Band+Notch)
+    setTuningRowVisible ("filter", ! pulse);
     for (auto* name : { "filt_lo", "filt_hi", "filt_order" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (! pulse && filterMode == 2);
-    if (auto* ed = getParameterEditor ("notch_hz"))
-        ed->setVisible (! pulse && filterMode > 0);
+        setTuningRowVisible (name, ! pulse && filterMode == 2);
+    setTuningRowVisible ("notch_hz", ! pulse && filterMode > 0);
 
     // The noise channel's settings once one is chosen (it is picked in the editor)
     for (auto* name : { "noise_mode", "noise_std" })
-        if (auto* ed = getParameterEditor (name))
-            ed->setVisible (! pulse && hasNoise);
+        setTuningRowVisible (name, ! pulse && hasNoise);
+
+    // Movement thresholds while Mov. Detect is on: SD and minimum times, or the absolute ACC threshold
+    for (auto* name : { "mov_std", "min_time_st", "min_time_mov" })
+        setTuningRowVisible (name, movement && ! accAbsolute);
+    for (auto* name : { "acc_thresh", "acc_window", "acc_scale" })
+        setTuningRowVisible (name, accAbsolute);
+
+    // Only the port of the chosen laser transport
+    const bool http = processor->getParameter ("laser_transport")->getValueAsString().equalsIgnoreCase ("HTTP");
+    setTuningRowVisible ("laser_udp_port", ! http);
+    setTuningRowVisible ("laser_port", http);
+
+    // A section title is shown while any of its settings is
+    Label* header = nullptr;
+    bool any = false;
+    for (const auto& row : tuningRows)
+    {
+        if (row.header != nullptr)
+        {
+            if (header != nullptr)
+                header->setVisible (any);
+            header = row.header;
+            any = false;
+        }
+        else if (row.editor != nullptr && row.editor->isVisible())
+            any = true;
+    }
+    if (header != nullptr)
+        header->setVisible (any);
 
     resized();
 }
@@ -567,22 +690,32 @@ void RippleDetectorCanvas::resized()
     rawRangeLabel->setBounds (x, 8, 40, 20);
     rawRangeCombo->setBounds (x + 40, 8, 95, 20);
 
-    // Parameter panel
-    const int panelX = width - PANEL_WIDTH + 15;
-    int y = TOOLBAR_HEIGHT + 10;
-    panelTitle->setBounds (panelX, y, PANEL_WIDTH - 30, 20);
-    y += 28;
+    // Tuning panel, scrolling when the tab is short
+    panelViewport.setBounds (width - PANEL_WIDTH, TOOLBAR_HEIGHT, PANEL_WIDTH, height - TOOLBAR_HEIGHT);
+    const int contentWidth = PANEL_WIDTH - panelViewport.getScrollBarThickness();
+    const int rowX = 15;
+    const int rowWidth = PANEL_WIDTH - 40;
+    int y = 10;
+    panelTitle->setBounds (rowX, y, rowWidth, 20);
+    y += 26;
 
-    for (auto* ed : getParameterEditors())
+    for (const auto& row : tuningRows)
     {
-        if (! ed->isVisible())
-            continue;
-        ed->setBounds (panelX, y, PANEL_WIDTH - 30, 20);
-        y += 26;
+        if (row.header != nullptr && row.header->isVisible())
+        {
+            row.header->setBounds (rowX - 4, y + 4, rowWidth, 16);
+            y += 22;
+        }
+        else if (row.editor != nullptr && row.editor->isVisible())
+        {
+            row.editor->setBounds (rowX, y, rowWidth, 20);
+            y += 26;
+        }
     }
 
-    calibrateButton->setBounds (panelX, y + 6, 100, 22);
-    statsLabel->setBounds (panelX, y + 34, PANEL_WIDTH - 25, 200);
+    calibrateButton->setBounds (rowX, y + 10, 100, 22);
+    statsLabel->setBounds (rowX, y + 38, contentWidth - 25, 200);
+    panelContent.setSize (contentWidth, y + 38 + 200);
 
     plotArea = Rectangle<int> (10, TOOLBAR_HEIGHT + 10, width - PANEL_WIDTH - 20, height - TOOLBAR_HEIGHT - 20);
 }

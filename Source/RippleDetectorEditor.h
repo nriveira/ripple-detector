@@ -43,6 +43,10 @@ private:
     std::unique_ptr<UtilityButton> calibrateButton;
     std::unique_ptr<ToggleButton> featureToggle;
     std::unique_ptr<UtilityButton> laserTestButton;
+    std::unique_ptr<UtilityButton> tuningButton;
+
+    /** Shows the viewer, whose Tuning panel holds the hyperparameters that are not on the editor */
+    void openTuningPanel();
 
     // Mov. Axes: several channels of another stream (e.g. the headstage IMU's), chosen in a pop-up
     std::unique_ptr<Label> movAxesLabel;
