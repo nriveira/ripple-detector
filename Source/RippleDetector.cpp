@@ -104,11 +104,11 @@ to a cortical contact), with no veto. Both: subtract, and veto on the noise chan
         "Filter",
         "Causal filter applied inside the plugin to the ripple and noise channels before detection. Off: the input is used as \
 it arrives (band-pass it upstream). Notch: only the notches (Notch Hz), for an input already band-passed upstream by a \
-filter without them. Band+Notch: the notches, then a Butterworth band-pass Filt. Low to Filt. High of order Filt. Order. \
+filter without them. Band+Notch (default): the notches, then a Butterworth band-pass Filt. Low to Filt. High of order Filt. Order. \
 Every filter adds delay: order 2 with notches at 180 and 240 Hz delays a 200 Hz ripple by about 6 ms, order 4 by about \
 10 ms (16 ms at 160 Hz). Changing it recalibrates.",
         { "Off", "Notch", "Band+Notch" },
-        0);
+        2);
 
     addFloatParameter (Parameter::STREAM_SCOPE, "filt_lo", "Filt. Low", "Low edge of the in-plugin band-pass (Filter: Band+Notch)", "Hz", 150, 1, 10000, 1);
     addFloatParameter (Parameter::STREAM_SCOPE, "filt_hi", "Filt. High", "High edge of the in-plugin band-pass (Filter: Band+Notch)", "Hz", 250, 2, 10000, 1);
