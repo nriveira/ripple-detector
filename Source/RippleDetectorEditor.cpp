@@ -193,7 +193,7 @@ RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
     addToggleParameterEditor (Parameter::PROCESSOR_SCOPE, "laser_trigger", col3, ROW_Y[2]);
     ParameterEditor* laserTrigger = getParameterEditor ("laser_trigger");
     laserTrigger->setLayout (ParameterEditor::Layout::nameOnLeft);
-    laserTrigger->setSize (TEXT_WIDTH - 58, ROW_HEIGHT);
+    laserTrigger->setSize (TEXT_WIDTH, ROW_HEIGHT);
 
     laserTestButton = std::make_unique<UtilityButton> ("TEST");
     laserTestButton->addListener (this);
@@ -203,7 +203,8 @@ RippleDetectorEditor::RippleDetectorEditor (GenericProcessor* parentNode)
                                  "after firing), BUSY (the laser was mid-pulse and ignores the trigger), NO MCU (the Pi has "
                                  "not heard from the laser controller), REJECTED (the Pi answered but did not fire), NO LINK "
                                  "(no answer from Laser Host and Port) or SET HOST.");
-    laserTestButton->setBounds (col3 + TEXT_WIDTH - 56, ROW_Y[2], 56, ROW_HEIGHT);
+    // Below the switch, in line with the boxes: beside it, the name "Laser Trigger" does not fit
+    laserTestButton->setBounds (col3 + TEXT_WIDTH / 2 + 2, ROW_Y[3], TEXT_WIDTH / 2 - 2, ROW_HEIGHT);
     addAndMakeVisible (laserTestButton.get());
 
     tuningButton = std::make_unique<UtilityButton> ("TUNING");
