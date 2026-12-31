@@ -266,7 +266,7 @@ void RippleDetectorCanvas::addSection (const String& title)
 {
     auto* label = sectionLabels.add (new Label ("Section", title.toUpperCase()));
     label->setFont (FontOptions ("Inter", "Semi Bold", 12.0f));
-    label->setColour (Label::textColourId, Colours::grey);
+    // No colour of its own, so it follows the theme like the other labels (grey vanished on the grey panel)
     panelContent.addAndMakeVisible (label);
 
     TuningRow row;
